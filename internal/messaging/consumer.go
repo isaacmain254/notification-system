@@ -12,7 +12,7 @@ import (
 )
 
 type EventStore interface {
-	BeginEventProcessing(context.Context, string) (bool, error)
+	Process(context.Context, string) error
 }
 
 func handleEvent(ctx context.Context, store EventStore, delivery amqp.Delivery) error {
@@ -26,8 +26,8 @@ func handleEvent(ctx context.Context, store EventStore, delivery amqp.Delivery) 
 	if message.Version != 1 || message.EventID == "" {
 		return fmt.Errorf("unsupported or incomplete event message")
 	}
-	if _, err := store.BeginEventProcessing(ctx, message.EventID); err != nil {
-		return fmt.Errorf("begin processing event %s: %w", message.EventID, err)
+	if err := store.Process(ctx, message.EventID); err != nil {
+		return fmt.Errorf("process event %s: %w", message.EventID, err)
 	}
 	return nil
 }

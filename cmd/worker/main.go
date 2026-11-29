@@ -12,6 +12,7 @@ import (
 
 	"github.com/isaacmain254/notification-system/internal/config"
 	"github.com/isaacmain254/notification-system/internal/database"
+	"github.com/isaacmain254/notification-system/internal/events"
 	"github.com/isaacmain254/notification-system/internal/messaging"
 )
 
@@ -32,6 +33,7 @@ func main() {
 	}
 	defer pool.Close()
 	repository := database.NewRepository(pool)
+	processor := events.NewEventProcessor(repository)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -47,7 +49,7 @@ func main() {
 	}()
 	go func() {
 		defer workers.Done()
-		results <- messaging.RunEventConsumer(workerCtx, cfg.Rabbitmq, repository, cfg.Rabbitmq.Prefetch, logger)
+		results <- messaging.RunEventConsumer(workerCtx, cfg.Rabbitmq, processor, cfg.Rabbitmq.Prefetch, logger)
 	}()
 
 	var workerErr error

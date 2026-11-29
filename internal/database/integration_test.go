@@ -71,14 +71,6 @@ func TestPostgresRepositories(t *testing.T) {
 	}); err == nil {
 		t.Fatal("duplicate event idempotency key unexpectedly succeeded")
 	}
-	eventID := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", event.ID.Bytes[0:4], event.ID.Bytes[4:6], event.ID.Bytes[6:8], event.ID.Bytes[8:10], event.ID.Bytes[10:16])
-	if transitioned, err := repo.BeginEventProcessing(ctx, eventID); err != nil || !transitioned {
-		t.Fatalf("begin event processing = %t, error = %v; want first transition", transitioned, err)
-	}
-	if transitioned, err := repo.BeginEventProcessing(ctx, eventID); err != nil || transitioned {
-		t.Fatalf("duplicate begin event processing = %t, error = %v; want idempotent no-op", transitioned, err)
-	}
-
 	template, err := repo.CreateTemplate(ctx, sqlc.CreateTemplateParams{
 		ApplicationID: app.ID, EventType: "test.event", Channel: "email",
 		Subject: pgtype.Text{String: "Hello", Valid: true}, Body: "body", IsActive: true,
@@ -229,6 +221,9 @@ func TestConcurrentEventIngestionIsAtomicAndIdempotent(t *testing.T) {
 
 func cleanupApplication(pool *pgxpool.Pool, applicationID pgtype.UUID) {
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, `DELETE FROM outbox_messages WHERE aggregate_id IN (SELECT id FROM events WHERE application_id = $1)`, applicationID)
+	_, _ = pool.Exec(ctx, `DELETE FROM outbox_messages WHERE aggregate_id IN (
+		SELECT id FROM events WHERE application_id = $1
+		UNION SELECT n.id FROM notifications n JOIN events e ON e.id = n.event_id WHERE e.application_id = $1
+	)`, applicationID)
 	_, _ = pool.Exec(ctx, "DELETE FROM applications WHERE id = $1", applicationID)
 }

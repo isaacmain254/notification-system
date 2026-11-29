@@ -55,8 +55,23 @@ func outboxPublishing(message sqlc.OutboxMessage) amqp.Publishing {
 	}
 }
 
+func outboxExchange(messageType string) (string, error) {
+	switch messageType {
+	case EventReceivedType:
+		return EventsExchange, nil
+	case DeliveryMessageType:
+		return DeliveryExchange, nil
+	default:
+		return "", fmt.Errorf("unsupported outbox message type %q", messageType)
+	}
+}
+
 func (p *confirmedPublisher) publish(ctx context.Context, ch *amqp.Channel, message sqlc.OutboxMessage) error {
-	if err := ch.PublishWithContext(ctx, EventsExchange, message.RoutingKey, true, false, outboxPublishing(message)); err != nil {
+	exchange, err := outboxExchange(message.MessageType)
+	if err != nil {
+		return err
+	}
+	if err := ch.PublishWithContext(ctx, exchange, message.RoutingKey, true, false, outboxPublishing(message)); err != nil {
 		return fmt.Errorf("publish outbox message %s: %w", uuidText(message.ID), err)
 	}
 	select {

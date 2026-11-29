@@ -18,11 +18,12 @@ import (
 // Repository exposes application-oriented persistence operations backed by sqlc.
 type Repository struct {
 	pool    *pgxpool.Pool
+	db      sqlc.DBTX
 	queries *sqlc.Queries
 }
 
 func NewRepository(pool *pgxpool.Pool) *Repository {
-	return &Repository{pool: pool, queries: sqlc.New(pool)}
+	return &Repository{pool: pool, db: pool, queries: sqlc.New(pool)}
 }
 
 func (r *Repository) CreateApplication(ctx context.Context, name, apiKeyHash string) (sqlc.Application, error) {
@@ -143,34 +144,107 @@ func (r *Repository) SetEventStatus(ctx context.Context, id pgtype.UUID, status 
 	return r.queries.SetEventStatus(ctx, sqlc.SetEventStatusParams{ID: id, Status: status})
 }
 
-// BeginEventProcessing atomically moves a pending event into processing. A
-// duplicate delivery for an event that is already processing or processed is
-// treated as successfully handled without changing its state.
-func (r *Repository) BeginEventProcessing(ctx context.Context, eventID string) (bool, error) {
+// ProcessEvent locks the event and commits rendered notifications, their delivery
+// outbox rows, and the processed status atomically. The renderer runs while the
+// event row is locked so duplicate broker deliveries cannot create duplicates.
+func (r *Repository) ProcessEvent(ctx context.Context, eventID string, render func(events.ProcessData) ([]events.RenderedNotification, error)) error {
 	var id pgtype.UUID
 	if err := id.Scan(eventID); err != nil {
-		return false, fmt.Errorf("parse event ID: %w", err)
+		return fmt.Errorf("parse event ID: %w", err)
 	}
-	var transitioned bool
-	err := r.pool.QueryRow(ctx, `
-		UPDATE events SET status = 'processing'
-		WHERE id = $1 AND status = 'pending'
-		RETURNING true
-	`, id).Scan(&transitioned)
-	if err == nil {
-		return transitioned, nil
+	return r.WithTx(ctx, func(tx *Repository) error {
+		var input events.ProcessData
+		var status string
+		err := tx.db.QueryRow(ctx, `
+			SELECT e.id::text, e.application_id::text, e.event_type, e.payload,
+			       r.id::text, r.external_user_id, COALESCE(r.email, ''), COALESCE(r.phone, ''), e.status
+			FROM events e JOIN recipients r ON r.id = e.recipient_id
+			WHERE e.id = $1 FOR UPDATE OF e`, id).Scan(
+			&input.EventID, &input.ApplicationID, &input.EventType, &input.Payload,
+			&input.RecipientID, &input.ExternalUserID, &input.Email, &input.Phone, &status)
+		if err != nil {
+			return fmt.Errorf("load and lock event: %w", err)
+		}
+		if status == "processed" || status == "failed" {
+			return nil
+		}
+		if status != "pending" && status != "processing" {
+			return fmt.Errorf("event has unexpected status %q", status)
+		}
+		if _, err := tx.db.Exec(ctx, `UPDATE events SET status = 'processing' WHERE id = $1`, id); err != nil {
+			return fmt.Errorf("mark event processing: %w", err)
+		}
+		rows, err := tx.db.Query(ctx, `SELECT channel, COALESCE(subject, ''), body FROM templates WHERE application_id = $1 AND event_type = $2 AND is_active = TRUE ORDER BY channel`, idFromString(input.ApplicationID), input.EventType)
+		if err != nil {
+			return fmt.Errorf("load active templates: %w", err)
+		}
+		for rows.Next() {
+			var tmpl events.ProcessTemplate
+			if err := rows.Scan(&tmpl.Channel, &tmpl.Subject, &tmpl.Body); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan active template: %w", err)
+			}
+			input.Templates = append(input.Templates, tmpl)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("read active templates: %w", err)
+		}
+		rows.Close()
+		notifications, err := render(input)
+		if err != nil {
+			return err
+		}
+		for _, notification := range notifications {
+			var notificationID string
+			err := tx.db.QueryRow(ctx, `
+				INSERT INTO notifications (event_id, recipient_id, channel, status, rendered_subject, rendered_body)
+				VALUES ($1, $2, $3, 'pending', NULLIF($4, ''), $5)
+				ON CONFLICT (event_id, channel) DO NOTHING RETURNING id::text`,
+				id, idFromString(input.RecipientID), notification.Channel, notification.Subject, notification.Body).Scan(&notificationID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("create %s notification: %w", notification.Channel, err)
+			}
+			if notification.Channel == "email" || notification.Channel == "sms" {
+				payload, err := json.Marshal(struct {
+					Version        int    `json:"version"`
+					NotificationID string `json:"notification_id"`
+					RecipientID    string `json:"recipient_id"`
+					Channel        string `json:"channel"`
+				}{1, notificationID, input.RecipientID, notification.Channel})
+				if err != nil {
+					return fmt.Errorf("encode delivery message: %w", err)
+				}
+				if _, err := tx.db.Exec(ctx, `INSERT INTO outbox_messages (message_type, aggregate_id, routing_key, payload) VALUES ('notification.deliver', $1, $2, $3)`, idFromString(notificationID), notification.Channel, payload); err != nil {
+					return fmt.Errorf("enqueue %s delivery: %w", notification.Channel, err)
+				}
+			}
+		}
+		if _, err := tx.db.Exec(ctx, `UPDATE events SET status = 'processed', processed_at = now() WHERE id = $1`, id); err != nil {
+			return fmt.Errorf("mark event processed: %w", err)
+		}
+		return nil
+	})
+}
+
+func idFromString(value string) pgtype.UUID {
+	var id pgtype.UUID
+	_ = id.Scan(value)
+	return id
+}
+
+func (r *Repository) MarkEventFailed(ctx context.Context, eventID string) error {
+	var id pgtype.UUID
+	if err := id.Scan(eventID); err != nil {
+		return fmt.Errorf("parse event ID: %w", err)
 	}
-	if !errors.Is(err, pgx.ErrNoRows) {
-		return false, fmt.Errorf("transition event to processing: %w", err)
+	if _, err := r.pool.Exec(ctx, `UPDATE events SET status = 'failed' WHERE id = $1 AND status <> 'processed'`, id); err != nil {
+		return fmt.Errorf("mark event failed: %w", err)
 	}
-	var status string
-	if err := r.pool.QueryRow(ctx, `SELECT status FROM events WHERE id = $1`, id).Scan(&status); err != nil {
-		return false, fmt.Errorf("read event processing status: %w", err)
-	}
-	if status == "processing" || status == "processed" {
-		return false, nil
-	}
-	return false, fmt.Errorf("event %s is in unexpected status %q", eventID, status)
+	return nil
 }
 
 func (r *Repository) CreateTemplate(ctx context.Context, arg sqlc.CreateTemplateParams) (sqlc.Template, error) {
@@ -232,7 +306,7 @@ func (r *Repository) WithTx(ctx context.Context, fn func(*Repository) error) err
 		return err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := fn(&Repository{pool: r.pool, queries: r.queries.WithTx(tx)}); err != nil {
+	if err := fn(&Repository{pool: r.pool, db: tx, queries: r.queries.WithTx(tx)}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

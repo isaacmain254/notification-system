@@ -60,27 +60,41 @@ func TestOutboxPublishingIsPersistentAndIdentified(t *testing.T) {
 	}
 }
 
-type eventStoreFunc func(context.Context, string) (bool, error)
+func TestOutboxMessageTypesSelectTheirExchanges(t *testing.T) {
+	for kind, want := range map[string]string{
+		EventReceivedType: EventsExchange, DeliveryMessageType: DeliveryExchange,
+	} {
+		got, err := outboxExchange(kind)
+		if err != nil || got != want {
+			t.Fatalf("outboxExchange(%q) = %q, %v; want %q", kind, got, err, want)
+		}
+	}
+	if _, err := outboxExchange("unknown"); err == nil {
+		t.Fatal("unknown outbox type unexpectedly accepted")
+	}
+}
 
-func (f eventStoreFunc) BeginEventProcessing(ctx context.Context, id string) (bool, error) {
+type eventStoreFunc func(context.Context, string) error
+
+func (f eventStoreFunc) Process(ctx context.Context, id string) error {
 	return f(ctx, id)
 }
 
 func TestHandleEventPersistsStatusAndAcceptsDuplicate(t *testing.T) {
-	for _, transitioned := range []bool{true, false} {
+	for range 2 {
 		calls := 0
-		err := handleEvent(context.Background(), eventStoreFunc(func(_ context.Context, id string) (bool, error) {
+		err := handleEvent(context.Background(), eventStoreFunc(func(_ context.Context, id string) error {
 			calls++
 			if id != "event-id" {
 				t.Fatalf("event ID = %q", id)
 			}
-			return transitioned, nil
+			return nil
 		}), amqp.Delivery{
 			Type: EventReceivedType,
 			Body: []byte(`{"version":1,"event_id":"event-id"}`),
 		})
 		if err != nil {
-			t.Fatalf("handle event (transitioned=%t): %v", transitioned, err)
+			t.Fatalf("handle event: %v", err)
 		}
 		if calls != 1 {
 			t.Fatalf("status transition calls = %d, want 1", calls)
@@ -89,9 +103,9 @@ func TestHandleEventPersistsStatusAndAcceptsDuplicate(t *testing.T) {
 }
 
 func TestHandleEventRejectsInvalidMessages(t *testing.T) {
-	store := eventStoreFunc(func(context.Context, string) (bool, error) {
+	store := eventStoreFunc(func(context.Context, string) error {
 		t.Fatal("invalid message reached event store")
-		return false, nil
+		return nil
 	})
 	for _, delivery := range []amqp.Delivery{
 		{Type: EventReceivedType, Body: []byte("{")},

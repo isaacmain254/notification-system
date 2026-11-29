@@ -17,10 +17,15 @@ const (
 	DefaultDBMaxConnIdleTime = 5
 	DefaultDBMaxConnLifeTime = 30
 	// Rabbitmq
-	DefaultRabbitmqHost     = "localhost"
-	DefaultRabbitmqPort     = 5672
-	DefaultRabbitmqUser     = "notification"
-	DefaultRabbitmqPassword = "notification-dev-password"
-	DefaultRabbitmqPrefetch = 10
-	DefaultOutboxBatchSize  = 50
+	DefaultRabbitmqHost           = "localhost"
+	DefaultRabbitmqPort           = 5672
+	DefaultRabbitmqUser           = "notification"
+	DefaultRabbitmqPassword       = "notification-dev-password"
+	DefaultRabbitmqPrefetch       = 10
+	DefaultOutboxBatchSize        = 50
+	DefaultSMTPHost               = "localhost"
+	DefaultSMTPPort               = 1025
+	DefaultSMTPFrom               = "notifications@localhost"
+	DefaultSMTPTLSMode            = "none"
+	DefaultProviderTimeoutSeconds = 15
 )

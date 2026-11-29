@@ -4,6 +4,7 @@ package database_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/isaacmain254/notification-system/internal/database"
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	"github.com/isaacmain254/notification-system/internal/delivery"
 	"github.com/isaacmain254/notification-system/internal/events"
 )
 
@@ -85,6 +87,41 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	}
 	if notificationCount != 3 || deliveryCount != 2 {
 		t.Fatalf("notifications/delivery outbox = %d/%d, want 3/2", notificationCount, deliveryCount)
+	}
+	var emailID, smsID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM notifications WHERE event_id = $1 AND channel = 'email'`, event.ID).Scan(&emailID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM notifications WHERE event_id = $1 AND channel = 'sms'`, event.ID).Scan(&smsID); err != nil {
+		t.Fatal(err)
+	}
+	if _, attempt, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 60); err != nil || !claimed || attempt != 1 {
+		t.Fatalf("claim email delivery = attempt %d claimed %t error %v", attempt, claimed, err)
+	}
+	if _, _, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 60); !errors.Is(err, delivery.ErrDeliveryInProgress) || claimed {
+		t.Fatalf("duplicate email claim = claimed %t error %v; want in-progress error", claimed, err)
+	}
+	if err := repo.CompleteDelivery(ctx, emailID, 1, "succeeded", "smtp", "<mail-id>", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, attempt, claimed, err := repo.ClaimDelivery(ctx, smsID, "sms", 60); err != nil || !claimed || attempt != 1 {
+		t.Fatalf("claim SMS delivery = attempt %d claimed %t error %v", attempt, claimed, err)
+	}
+	if err := repo.CompleteDelivery(ctx, smsID, 1, "failed", "mock-sms", "", "simulated provider failure"); err != nil {
+		t.Fatal(err)
+	}
+	var emailStatus, smsStatus, failure string
+	if err := pool.QueryRow(ctx, `SELECT status FROM notifications WHERE id = $1`, emailID).Scan(&emailStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM notifications WHERE id = $1`, smsID).Scan(&smsStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT error_message FROM delivery_attempts WHERE notification_id = $1`, smsID).Scan(&failure); err != nil {
+		t.Fatal(err)
+	}
+	if emailStatus != "delivered" || smsStatus != "failed" || failure != "simulated provider failure" {
+		t.Fatalf("delivery statuses/errors = %q/%q/%q", emailStatus, smsStatus, failure)
 	}
 
 	badEvent, err := repo.CreateEvent(ctx, sqlc.CreateEventParams{

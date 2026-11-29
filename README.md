@@ -2,16 +2,16 @@
 
 ## Local PostgreSQL development
 
-Copy `.env.example` to `.env` and adjust the development credentials if needed. Docker Compose reads `.env`; Go reads process environment variables and does not load `.env` files itself.
+Copy `.env.example` to `.env` and adjust the development credentials if needed. Docker Compose reads `.env`; Go reads process environment variables and does not load `.env` files itself. Mailpit receives development email over SMTP on port `1025`; its inbox UI is available at `http://localhost:8025`.
 
 ```powershell
 Copy-Item .env.example .env
-docker compose up -d postgres rabbitmq
+docker compose up -d postgres rabbitmq mailpit
 go run ./cmd/migrate
 go run ./cmd/api
 ```
 
-The database listens on the configured `DB_PORT` (default `5432`), RabbitMQ on `RABBITMQ_PORT` (default `5672`), and its management UI on port `15672`. The API listens on `SERVICE_PORT` (default `5000`) and verifies the database connection at startup. Start `go run ./cmd/worker` in a second terminal to publish outbox messages and consume events. The worker retries RabbitMQ connections while the broker is unavailable.
+The database listens on the configured `DB_PORT` (default `5432`), RabbitMQ on `RABBITMQ_PORT` (default `5672`), and its management UI on port `15672`. The API listens on `SERVICE_PORT` (default `5000`) and verifies the database connection at startup. Start `go run ./cmd/worker` in a second terminal to publish outbox messages, process events, and deliver email and mock SMS. SMTP defaults target Mailpit locally; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, optional `SMTP_USERNAME`/`SMTP_PASSWORD`, and `SMTP_TLS_MODE` (`none`, `starttls`, or `implicit`) for another SMTP server. The worker retries RabbitMQ connections while the broker is unavailable.
 
 Useful Make targets are `make db-up`, `make rabbitmq-up`, `make infra-up`, `make db-down`, `make migrate-up`, `make migrate-down`, `make sqlc`, `make test`, and `make vet`. The `migrate-down` target drops the current schema migration; use it only with disposable development data.
 

@@ -33,10 +33,21 @@ type RabbitmqConfig struct {
 	BatchSize int
 }
 
+type SMTPConfig struct {
+	Host     string
+	Port     int
+	Username string
+	Password string
+	From     string
+	TLSMode  string
+}
+
 type Config struct {
-	Service  ServiceConfig
-	Database DatabaseConfig
-	Rabbitmq RabbitmqConfig
+	Service                ServiceConfig
+	Database               DatabaseConfig
+	Rabbitmq               RabbitmqConfig
+	SMTP                   SMTPConfig
+	ProviderTimeoutSeconds int
 }
 
 func LoadConfig() (*Config, error) {
@@ -73,6 +84,14 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	smtpPort, err := getEnvInt("SMTP_PORT", DefaultSMTPPort)
+	if err != nil {
+		return nil, err
+	}
+	providerTimeout, err := getEnvInt("PROVIDER_TIMEOUT_SECONDS", DefaultProviderTimeoutSeconds)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		Service: ServiceConfig{
@@ -101,6 +120,12 @@ func LoadConfig() (*Config, error) {
 			Prefetch:  rabbitmqPrefetch,
 			BatchSize: outboxBatchSize,
 		},
+		SMTP: SMTPConfig{
+			Host: getEnv("SMTP_HOST", DefaultSMTPHost), Port: smtpPort,
+			Username: getEnv("SMTP_USERNAME", ""), Password: getEnv("SMTP_PASSWORD", ""),
+			From: getEnv("SMTP_FROM", DefaultSMTPFrom), TLSMode: getEnv("SMTP_TLS_MODE", DefaultSMTPTLSMode),
+		},
+		ProviderTimeoutSeconds: providerTimeout,
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -143,6 +168,24 @@ func (c *Config) Validate() error {
 	}
 	if c.Rabbitmq.Prefetch < 1 || c.Rabbitmq.BatchSize < 1 {
 		return fmt.Errorf("RABBITMQ_PREFETCH and OUTBOX_BATCH_SIZE must be positive")
+	}
+	if c.SMTP.Host == "" || c.SMTP.From == "" {
+		return fmt.Errorf("SMTP_HOST and SMTP_FROM must not be empty")
+	}
+	if c.SMTP.Port < 1 || c.SMTP.Port > 65535 {
+		return fmt.Errorf("SMTP_PORT must be between 1 and 65535; got %d", c.SMTP.Port)
+	}
+	if c.SMTP.TLSMode != "none" && c.SMTP.TLSMode != "starttls" && c.SMTP.TLSMode != "implicit" {
+		return fmt.Errorf("SMTP_TLS_MODE must be none, starttls, or implicit")
+	}
+	if (c.SMTP.Username == "") != (c.SMTP.Password == "") {
+		return fmt.Errorf("SMTP_USERNAME and SMTP_PASSWORD must be configured together")
+	}
+	if c.SMTP.TLSMode == "none" && c.SMTP.Username != "" {
+		return fmt.Errorf("SMTP credentials require SMTP_TLS_MODE=starttls or implicit")
+	}
+	if c.ProviderTimeoutSeconds < 1 || c.ProviderTimeoutSeconds > 300 {
+		return fmt.Errorf("PROVIDER_TIMEOUT_SECONDS must be between 1 and 300")
 	}
 	return nil
 }

@@ -93,3 +93,14 @@ func waitReconnect(ctx context.Context, attempt int) error {
 		return nil
 	}
 }
+
+// DialForWorker exposes the shared RabbitMQ connection setup to sibling worker packages.
+func DialForWorker(ctx context.Context, cfg config.RabbitmqConfig) (*amqp.Connection, error) {
+	return dial(ctx, cfg)
+}
+
+// DeclareTopologyForWorker ensures channel workers use the same durable topology.
+func DeclareTopologyForWorker(ch *amqp.Channel) error { return declareTopology(ch) }
+
+// WaitForReconnect allows sibling workers to share the broker backoff policy.
+func WaitForReconnect(ctx context.Context, attempt int) error { return waitReconnect(ctx, attempt) }

@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	"github.com/isaacmain254/notification-system/internal/delivery"
 	"github.com/isaacmain254/notification-system/internal/events"
 )
 
@@ -270,6 +271,85 @@ func (r *Repository) ListNotifications(ctx context.Context, recipientID pgtype.U
 func (r *Repository) MarkNotificationRead(ctx context.Context, notificationID, recipientID pgtype.UUID) (int64, error) {
 	return r.queries.MarkNotificationRead(ctx, sqlc.MarkNotificationReadParams{
 		ID: notificationID, RecipientID: recipientID,
+	})
+}
+
+// ClaimDelivery moves a pending notification to processing and reserves its
+// next attempt number while holding a row lock against concurrent consumers.
+func (r *Repository) ClaimDelivery(ctx context.Context, notificationID, channel string, leaseSeconds float64) (delivery.Notification, int32, bool, error) {
+	var id pgtype.UUID
+	if err := id.Scan(notificationID); err != nil {
+		return delivery.Notification{}, 0, false, fmt.Errorf("parse notification ID: %w", err)
+	}
+	var result delivery.Notification
+	var attempt int32
+	claimed := false
+	err := r.WithTx(ctx, func(tx *Repository) error {
+		var status string
+		var leaseExpired bool
+		err := tx.db.QueryRow(ctx, `
+			SELECT n.status, n.channel, n.id::text, n.recipient_id::text,
+			       COALESCE(n.rendered_subject, ''), n.rendered_body,
+			       COALESCE(r.email, ''), COALESCE(r.phone, ''),
+			       (SELECT count(*)::int FROM delivery_attempts a WHERE a.notification_id = n.id) + 1,
+		       n.updated_at < now() - make_interval(secs => $2)
+			FROM notifications n JOIN recipients r ON r.id = n.recipient_id
+			WHERE n.id = $1 FOR UPDATE OF n`, id, leaseSeconds).Scan(
+			&status, &result.Channel, &result.ID, &result.RecipientID, &result.Subject, &result.Body,
+			&result.Email, &result.Phone, &attempt, &leaseExpired)
+		if err != nil {
+			return fmt.Errorf("load delivery notification: %w", err)
+		}
+		if status == "processing" && !leaseExpired {
+			return fmt.Errorf("%w: %s", delivery.ErrDeliveryInProgress, notificationID)
+		}
+		if status != "pending" && status != "processing" {
+			return nil
+		}
+		if result.Channel != channel {
+			return fmt.Errorf("notification channel %q does not match queue %q", result.Channel, channel)
+		}
+		if _, err := tx.db.Exec(ctx, `UPDATE notifications SET status = 'processing', updated_at = now() WHERE id = $1`, id); err != nil {
+			return fmt.Errorf("mark notification processing: %w", err)
+		}
+		claimed = true
+		return nil
+	})
+	return result, attempt, claimed, err
+}
+
+// CompleteDelivery persists the provider outcome and notification state together.
+func (r *Repository) CompleteDelivery(ctx context.Context, notificationID string, attempt int32, attemptStatus, provider, providerMessageID, errorMessage string) error {
+	if attemptStatus != "succeeded" && attemptStatus != "failed" {
+		return fmt.Errorf("invalid delivery attempt status %q", attemptStatus)
+	}
+	var id pgtype.UUID
+	if err := id.Scan(notificationID); err != nil {
+		return fmt.Errorf("parse notification ID: %w", err)
+	}
+	if len([]rune(errorMessage)) > 2000 {
+		errorMessage = string([]rune(errorMessage)[:2000])
+	}
+	return r.WithTx(ctx, func(tx *Repository) error {
+		status := "failed"
+		if attemptStatus == "succeeded" {
+			status = "delivered"
+		}
+		tag, err := tx.db.Exec(ctx, `UPDATE notifications SET status = $2, updated_at = now() WHERE id = $1 AND status = 'processing'`, id, status)
+		if err != nil {
+			return fmt.Errorf("update notification status: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("notification %s is not processing", notificationID)
+		}
+		_, err = tx.db.Exec(ctx, `
+			INSERT INTO delivery_attempts (notification_id, attempt_number, status, provider, provider_message_id, error_message)
+			VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''))`,
+			id, attempt, attemptStatus, provider, providerMessageID, errorMessage)
+		if err != nil {
+			return fmt.Errorf("record delivery attempt: %w", err)
+		}
+		return nil
 	})
 }
 

@@ -15,7 +15,7 @@ const createDeliveryAttempt = `-- name: CreateDeliveryAttempt :one
 INSERT INTO delivery_attempts
     (notification_id, attempt_number, status, provider, provider_message_id, error_message)
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, notification_id, attempt_number, status, provider, provider_message_id, error_message, attempted_at
+RETURNING id, notification_id, attempt_number, status, provider, provider_message_id, error_message, attempted_at, retry_generation
 `
 
 type CreateDeliveryAttemptParams struct {
@@ -46,12 +46,13 @@ func (q *Queries) CreateDeliveryAttempt(ctx context.Context, arg CreateDeliveryA
 		&i.ProviderMessageID,
 		&i.ErrorMessage,
 		&i.AttemptedAt,
+		&i.RetryGeneration,
 	)
 	return i, err
 }
 
 const listDeliveryAttempts = `-- name: ListDeliveryAttempts :many
-SELECT id, notification_id, attempt_number, status, provider, provider_message_id, error_message, attempted_at FROM delivery_attempts WHERE notification_id = $1 ORDER BY attempt_number
+SELECT id, notification_id, attempt_number, status, provider, provider_message_id, error_message, attempted_at, retry_generation FROM delivery_attempts WHERE notification_id = $1 ORDER BY attempt_number
 `
 
 func (q *Queries) ListDeliveryAttempts(ctx context.Context, notificationID pgtype.UUID) ([]DeliveryAttempt, error) {
@@ -72,6 +73,7 @@ func (q *Queries) ListDeliveryAttempts(ctx context.Context, notificationID pgtyp
 			&i.ProviderMessageID,
 			&i.ErrorMessage,
 			&i.AttemptedAt,
+			&i.RetryGeneration,
 		); err != nil {
 			return nil, err
 		}

@@ -3,9 +3,11 @@ package messaging
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/isaacmain254/notification-system/internal/config"
@@ -17,20 +19,26 @@ type EventStore interface {
 
 func handleEvent(ctx context.Context, store EventStore, delivery amqp.Delivery) error {
 	if delivery.Type != EventReceivedType {
-		return fmt.Errorf("unexpected event message type %q", delivery.Type)
+		return fmt.Errorf("%w: unexpected event message type %q", ErrInvalidEventMessage, delivery.Type)
 	}
 	var message EventMessage
 	if err := json.Unmarshal(delivery.Body, &message); err != nil {
-		return fmt.Errorf("decode event message: %w", err)
+		return fmt.Errorf("%w: decode event message: %v", ErrInvalidEventMessage, err)
 	}
 	if message.Version != 1 || message.EventID == "" {
-		return fmt.Errorf("unsupported or incomplete event message")
+		return fmt.Errorf("%w: unsupported or incomplete event message", ErrInvalidEventMessage)
+	}
+	var eventID pgtype.UUID
+	if err := eventID.Scan(message.EventID); err != nil {
+		return fmt.Errorf("%w: invalid event ID", ErrInvalidEventMessage)
 	}
 	if err := store.Process(ctx, message.EventID); err != nil {
 		return fmt.Errorf("process event %s: %w", message.EventID, err)
 	}
 	return nil
 }
+
+var ErrInvalidEventMessage = errors.New("invalid event message")
 
 // RunEventConsumer reconnects until the context is cancelled. Delivery
 // acknowledgements follow the durable, idempotent event status transition.
@@ -54,7 +62,7 @@ func RunEventConsumer(ctx context.Context, cfg config.RabbitmqConfig, store Even
 		}
 		ch, err := conn.Channel()
 		if err == nil {
-			err = declareTopology(ch)
+			err = declareTopology(ch, cfg.DeliveryRetryDelays)
 		}
 		if err == nil {
 			err = ch.Qos(prefetch, 0, false)
@@ -95,6 +103,19 @@ func RunEventConsumer(ctx context.Context, cfg config.RabbitmqConfig, store Even
 				}
 				if err := handleEvent(ctx, store, delivery); err != nil {
 					logger.Error("process RabbitMQ event", "message_id", delivery.MessageId, "error", err)
+					if errors.Is(err, ErrInvalidEventMessage) {
+						if deadErr := DeadLetter(ctx, cfg, delivery, err.Error()); deadErr != nil {
+							logger.Error("dead-letter invalid event", "message_id", delivery.MessageId, "error", deadErr)
+							if nackErr := delivery.Nack(false, true); nackErr != nil {
+								connected = false
+							}
+							continue
+						}
+						if ackErr := delivery.Ack(false); ackErr != nil {
+							connected = false
+						}
+						continue
+					}
 					if nackErr := delivery.Nack(false, true); nackErr != nil {
 						logger.Error("requeue RabbitMQ event", "error", nackErr)
 						connected = false

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -13,9 +14,12 @@ import (
 )
 
 const (
-	EventsExchange   = "notifications.events"
-	EventQueue       = "notifications.event_processor"
-	DeliveryExchange = "notifications.delivery"
+	EventsExchange     = "notifications.events"
+	EventQueue         = "notifications.event_processor"
+	DeliveryExchange   = "notifications.delivery"
+	RetryExchange      = "notifications.retry"
+	DeadLetterExchange = "notifications.dead"
+	DeadLetterQueue    = "notifications.dead_letter"
 )
 
 const (
@@ -45,7 +49,11 @@ func dial(ctx context.Context, cfg config.RabbitmqConfig) (*amqp.Connection, err
 }
 
 // declareTopology sets up the necessary exchanges, queues, and bindings in RabbitMQ for the notification system.
-func declareTopology(ch *amqp.Channel) error {
+func declareTopology(ch *amqp.Channel, retrySchedules ...[]time.Duration) error {
+	delays := []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute}
+	if len(retrySchedules) > 0 {
+		delays = retrySchedules[0]
+	}
 	if err := ch.ExchangeDeclare(EventsExchange, "topic", true, false, false, false, nil); err != nil {
 		return fmt.Errorf("declare events exchange: %w", err)
 	}
@@ -58,6 +66,18 @@ func declareTopology(ch *amqp.Channel) error {
 	if err := ch.ExchangeDeclare(DeliveryExchange, "direct", true, false, false, false, nil); err != nil {
 		return fmt.Errorf("declare delivery exchange: %w", err)
 	}
+	if err := ch.ExchangeDeclare(RetryExchange, "direct", true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare retry exchange: %w", err)
+	}
+	if err := ch.ExchangeDeclare(DeadLetterExchange, "fanout", true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare dead-letter exchange: %w", err)
+	}
+	if _, err := ch.QueueDeclare(DeadLetterQueue, true, false, false, false, nil); err != nil {
+		return fmt.Errorf("declare dead-letter queue: %w", err)
+	}
+	if err := ch.QueueBind(DeadLetterQueue, "", DeadLetterExchange, false, nil); err != nil {
+		return fmt.Errorf("bind dead-letter queue: %w", err)
+	}
 	for _, name := range []string{"email", "sms", "inapp"} {
 		queue := deliveryQueue(name)
 		if _, err := ch.QueueDeclare(queue, true, false, false, false, nil); err != nil {
@@ -66,8 +86,30 @@ func declareTopology(ch *amqp.Channel) error {
 		if err := ch.QueueBind(queue, name, DeliveryExchange, false, nil); err != nil {
 			return fmt.Errorf("bind %s queue: %w", queue, err)
 		}
+		if name == "inapp" {
+			continue
+		}
+		for index, delay := range delays {
+			route := name + "." + strconv.Itoa(index+1)
+			retryQueue := retryQueueName(name, index+1, delay)
+			args := amqp.Table{
+				"x-message-ttl":             int32(delay / time.Millisecond),
+				"x-dead-letter-exchange":    DeliveryExchange,
+				"x-dead-letter-routing-key": name,
+			}
+			if _, err := ch.QueueDeclare(retryQueue, true, false, false, false, args); err != nil {
+				return fmt.Errorf("declare %s retry queue: %w", name, err)
+			}
+			if err := ch.QueueBind(retryQueue, route, RetryExchange, false, nil); err != nil {
+				return fmt.Errorf("bind %s retry queue: %w", name, err)
+			}
+		}
 	}
 	return nil
+}
+
+func retryQueueName(channel string, delayIndex int, delay time.Duration) string {
+	return fmt.Sprintf("notifications.%s.retry.%d.%dms", channel, delayIndex, delay/time.Millisecond)
 }
 
 // reconnectDelay calculates the delay before the next reconnection attempt based on the number of previous attempts, using an exponential backoff strategy.
@@ -100,7 +142,62 @@ func DialForWorker(ctx context.Context, cfg config.RabbitmqConfig) (*amqp.Connec
 }
 
 // DeclareTopologyForWorker ensures channel workers use the same durable topology.
-func DeclareTopologyForWorker(ch *amqp.Channel) error { return declareTopology(ch) }
+func DeclareTopologyForWorker(ch *amqp.Channel, delays ...[]time.Duration) error {
+	return declareTopology(ch, delays...)
+}
 
 // WaitForReconnect allows sibling workers to share the broker backoff policy.
 func WaitForReconnect(ctx context.Context, attempt int) error { return waitReconnect(ctx, attempt) }
+
+// DeadLetter transfers a poison message to the durable dead-letter queue and
+// waits for broker confirmation before callers acknowledge the source delivery.
+func DeadLetter(ctx context.Context, cfg config.RabbitmqConfig, original amqp.Delivery, reason string) error {
+	conn, err := dial(ctx, cfg)
+	if err != nil {
+		return fmt.Errorf("connect for dead-letter transfer: %w", err)
+	}
+	defer conn.Close()
+	ch, err := conn.Channel()
+	if err != nil {
+		return fmt.Errorf("open dead-letter channel: %w", err)
+	}
+	defer ch.Close()
+	if err := declareTopology(ch, cfg.DeliveryRetryDelays); err != nil {
+		return err
+	}
+	if err := ch.Confirm(false); err != nil {
+		return fmt.Errorf("enable dead-letter confirms: %w", err)
+	}
+	confirms := ch.NotifyPublish(make(chan amqp.Confirmation, 1))
+	returns := ch.NotifyReturn(make(chan amqp.Return, 1))
+	headers := amqp.Table{}
+	for key, value := range original.Headers {
+		headers[key] = value
+	}
+	headers["dead_letter_reason"] = reason
+	message := amqp.Publishing{
+		ContentType: original.ContentType, DeliveryMode: amqp.Persistent,
+		MessageId: original.MessageId, Type: DeadLetterMessageType,
+		Timestamp: time.Now().UTC(), Headers: headers, Body: original.Body,
+	}
+	if err := ch.PublishWithContext(ctx, DeadLetterExchange, "", true, false, message); err != nil {
+		return fmt.Errorf("publish dead-letter message: %w", err)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case confirmation, ok := <-confirms:
+		if !ok {
+			return fmt.Errorf("dead-letter confirm channel closed")
+		}
+		if !confirmation.Ack {
+			return fmt.Errorf("broker negatively acknowledged dead-letter message")
+		}
+		select {
+		case returned := <-returns:
+			return fmt.Errorf("dead-letter message unroutable: %s", returned.ReplyText)
+		default:
+			return nil
+		}
+	}
+}

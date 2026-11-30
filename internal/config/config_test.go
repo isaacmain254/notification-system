@@ -50,3 +50,26 @@ func TestSMTPConfigDefaultsAndTLSValidation(t *testing.T) {
 		t.Fatalf("STARTTLS configuration rejected: %v", err)
 	}
 }
+
+func TestDeliveryRetryConfigurationRequiresOneDelayPerRetry(t *testing.T) {
+	for key, value := range map[string]string{
+		"DELIVERY_MAX_ATTEMPTS": "3", "DELIVERY_RETRY_DELAYS": "2s,10s",
+	} {
+		t.Setenv(key, value)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Rabbitmq.MaxDeliveryAttempts != 3 || len(cfg.Rabbitmq.DeliveryRetryDelays) != 2 {
+		t.Fatalf("retry config = %+v", cfg.Rabbitmq)
+	}
+	t.Setenv("DELIVERY_RETRY_DELAYS", "10s,2s")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("non-increasing retry delays accepted")
+	}
+	t.Setenv("DELIVERY_RETRY_DELAYS", "bad")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid retry delay accepted")
+	}
+}

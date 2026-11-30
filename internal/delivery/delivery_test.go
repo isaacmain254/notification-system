@@ -13,22 +13,25 @@ import (
 
 type storeStub struct {
 	notification                                       Notification
-	attempt                                            int32
 	claimed                                            bool
 	claimErr                                           error
 	completeErr                                        error
 	completeStatus, provider, providerID, errorMessage string
+	completed                                          Notification
 	completeCalls                                      int
 }
 
-func (s *storeStub) ClaimDelivery(context.Context, string, string, float64) (Notification, int32, bool, error) {
-	return s.notification, s.attempt, s.claimed, s.claimErr
+func (s *storeStub) ClaimDelivery(_ context.Context, _, _ string, generation, attempt int32, _ float64) (Notification, bool, error) {
+	s.notification.RetryGeneration, s.notification.RetryAttempt = generation, attempt
+	return s.notification, s.claimed, s.claimErr
 }
-func (s *storeStub) CompleteDelivery(_ context.Context, _ string, _ int32, status, provider, providerID, message string) error {
+func (s *storeStub) CompleteDelivery(_ context.Context, notification Notification, status, provider, providerID, message string, _ RetryPolicy) error {
 	s.completeCalls++
 	s.completeStatus, s.provider, s.providerID, s.errorMessage = status, provider, providerID, message
+	s.completed = notification
 	return s.completeErr
 }
+func (s *storeStub) RetryFailedNotification(context.Context, string) error { return nil }
 
 type emailStub struct {
 	id  string
@@ -62,10 +65,10 @@ func (blockingSMS) Send(ctx context.Context, _ SMSMessage) (string, error) {
 }
 
 func TestDeliveryServiceRecordsSuccessAndSkipsDuplicates(t *testing.T) {
-	store := &storeStub{notification: Notification{ID: "n-1", Email: "person@example.test", Subject: "hello", Body: "<b>hi</b>"}, attempt: 1, claimed: true}
+	store := &storeStub{notification: Notification{ID: "n-1", Email: "person@example.test", Subject: "hello", Body: "<b>hi</b>", AttemptNumber: 1}, claimed: true}
 	provider := &emailStub{id: "smtp-id"}
 	service := NewService(store, provider, nil, time.Second)
-	if err := service.Deliver(context.Background(), "n-1", "email"); err != nil {
+	if err := service.Deliver(context.Background(), "n-1", "email", 0, 1); err != nil {
 		t.Fatal(err)
 	}
 	if store.completeStatus != "succeeded" || store.provider != "test-email" || store.providerID != "smtp-id" {
@@ -75,7 +78,7 @@ func TestDeliveryServiceRecordsSuccessAndSkipsDuplicates(t *testing.T) {
 		t.Fatalf("provider message = %+v", provider.got)
 	}
 	store.claimed = false
-	if err := service.Deliver(context.Background(), "n-1", "email"); err != nil {
+	if err := service.Deliver(context.Background(), "n-1", "email", 0, 1); err != nil {
 		t.Fatal(err)
 	}
 	if store.completeCalls != 1 {
@@ -84,10 +87,10 @@ func TestDeliveryServiceRecordsSuccessAndSkipsDuplicates(t *testing.T) {
 }
 
 func TestDeliveryServicePersistsProviderFailureAndTimeout(t *testing.T) {
-	store := &storeStub{notification: Notification{ID: "n-2", Phone: "+254700000000"}, attempt: 2, claimed: true}
+	store := &storeStub{notification: Notification{ID: "n-2", Phone: "+254700000000", AttemptNumber: 2}, claimed: true}
 	provider := &smsStub{err: errors.New("provider unavailable")}
 	service := NewService(store, nil, provider, 30*time.Millisecond)
-	if err := service.Deliver(context.Background(), "n-2", "sms"); err != nil {
+	if err := service.Deliver(context.Background(), "n-2", "sms", 0, 2); err != nil {
 		t.Fatal(err)
 	}
 	if store.completeStatus != "failed" || store.provider != "test-sms" || !strings.Contains(store.errorMessage, "unavailable") {
@@ -96,7 +99,7 @@ func TestDeliveryServicePersistsProviderFailureAndTimeout(t *testing.T) {
 
 	store.claimed, store.completeCalls = true, 0
 	store.notification.Phone = ""
-	if err := service.Deliver(context.Background(), "n-2", "sms"); err != nil {
+	if err := service.Deliver(context.Background(), "n-2", "sms", 0, 2); err != nil {
 		t.Fatal(err)
 	}
 	if store.completeStatus != "failed" || store.provider != "validation" {
@@ -104,7 +107,7 @@ func TestDeliveryServicePersistsProviderFailureAndTimeout(t *testing.T) {
 	}
 	store.notification.Phone, store.completeCalls = "+254700000000", 0
 	service = NewService(store, nil, blockingSMS{}, 10*time.Millisecond)
-	if err := service.Deliver(context.Background(), "n-2", "sms"); err != nil {
+	if err := service.Deliver(context.Background(), "n-2", "sms", 0, 2); err != nil {
 		t.Fatal(err)
 	}
 	if store.completeStatus != "failed" || !strings.Contains(store.errorMessage, "deadline") {

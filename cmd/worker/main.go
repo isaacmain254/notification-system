@@ -37,9 +37,10 @@ func main() {
 	defer pool.Close()
 	repository := database.NewRepository(pool)
 	processor := events.NewEventProcessor(repository)
-	deliveryService := delivery.NewService(repository,
+	deliveryService := delivery.NewServiceWithPolicy(repository,
 		email.NewSMTPProvider(cfg.SMTP), sms.NewMockProvider(logger),
-		time.Duration(cfg.ProviderTimeoutSeconds)*time.Second, logger)
+		time.Duration(cfg.ProviderTimeoutSeconds)*time.Second,
+		delivery.RetryPolicy{MaxAttempts: cfg.Rabbitmq.MaxDeliveryAttempts, Delays: cfg.Rabbitmq.DeliveryRetryDelays}, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

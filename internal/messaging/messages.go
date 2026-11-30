@@ -2,6 +2,8 @@ package messaging
 
 const EventReceivedType = "event.received"
 const DeliveryMessageType = "notification.deliver"
+const DeliveryRetryType = "notification.retry"
+const DeadLetterMessageType = "notification.dead"
 
 type EventMessage struct {
 	Version       int    `json:"version"`
@@ -16,4 +18,7 @@ type DeliveryMessage struct {
 	NotificationID string `json:"notification_id"`
 	RecipientID    string `json:"recipient_id"`
 	Channel        string `json:"channel"`
+	Generation     int32  `json:"generation,omitempty"`
+	Attempt        int32  `json:"attempt,omitempty"`
+	Failure        string `json:"failure,omitempty"`
 }

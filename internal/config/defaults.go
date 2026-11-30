@@ -23,6 +23,8 @@ const (
 	DefaultRabbitmqPassword       = "notification-dev-password"
 	DefaultRabbitmqPrefetch       = 10
 	DefaultOutboxBatchSize        = 50
+	DefaultDeliveryMaxAttempts    = 5
+	DefaultDeliveryRetryDelays    = "5s,30s,2m,5m"
 	DefaultSMTPHost               = "localhost"
 	DefaultSMTPPort               = 1025
 	DefaultSMTPFrom               = "notifications@localhost"

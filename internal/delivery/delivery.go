@@ -35,28 +35,43 @@ type SMSProvider interface {
 }
 
 type Notification struct {
-	ID          string
-	Channel     string
-	RecipientID string
-	Email       string
-	Phone       string
-	Subject     string
-	Body        string
+	ID              string
+	Channel         string
+	RecipientID     string
+	RetryGeneration int32
+	RetryAttempt    int32
+	AttemptNumber   int32
+	Email           string
+	Phone           string
+	Subject         string
+	Body            string
 }
 
 type Store interface {
-	ClaimDelivery(context.Context, string, string, float64) (Notification, int32, bool, error)
-	CompleteDelivery(context.Context, string, int32, string, string, string, string) error
+	ClaimDelivery(context.Context, string, string, int32, int32, float64) (Notification, bool, error)
+	CompleteDelivery(context.Context, Notification, string, string, string, string, RetryPolicy) error
+	RetryFailedNotification(context.Context, string) error
+}
+
+type RetryPolicy struct {
+	MaxAttempts int
+	Delays      []time.Duration
+}
+
+func DefaultRetryPolicy() RetryPolicy {
+	return RetryPolicy{MaxAttempts: 5, Delays: []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute}}
 }
 
 var ErrDeliveryInProgress = errors.New("notification delivery is already in progress")
+var ErrNotificationNotRetryable = errors.New("notification is not eligible for manual retry")
 
 type Service struct {
-	store   Store
-	email   EmailProvider
-	sms     SMSProvider
-	timeout time.Duration
-	logger  *slog.Logger
+	store       Store
+	email       EmailProvider
+	sms         SMSProvider
+	timeout     time.Duration
+	logger      *slog.Logger
+	retryPolicy RetryPolicy
 }
 
 func NewService(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, loggers ...*slog.Logger) *Service {
@@ -67,14 +82,34 @@ func NewService(store Store, email EmailProvider, sms SMSProvider, timeout time.
 	if len(loggers) > 0 && loggers[0] != nil {
 		logger = loggers[0]
 	}
-	return &Service{store: store, email: email, sms: sms, timeout: timeout, logger: logger}
+	return newService(store, email, sms, timeout, DefaultRetryPolicy(), logger)
+}
+
+func NewServiceWithPolicy(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, policy RetryPolicy, logger *slog.Logger) *Service {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return newService(store, email, sms, timeout, policy, logger)
+}
+
+func newService(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, policy RetryPolicy, logger *slog.Logger) *Service {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	if policy.MaxAttempts < 1 || len(policy.Delays) != policy.MaxAttempts-1 {
+		policy = DefaultRetryPolicy()
+	}
+	return &Service{store: store, email: email, sms: sms, timeout: timeout, logger: logger, retryPolicy: policy}
 }
 
 // Deliver claims the notification before calling an external provider. Provider
 // failures are persisted as failed attempts; database failures are returned so
 // the RabbitMQ delivery can be requeued.
-func (s *Service) Deliver(ctx context.Context, notificationID, channel string) error {
-	notification, attempt, claimed, err := s.store.ClaimDelivery(ctx, notificationID, channel, s.timeout.Seconds()+30)
+func (s *Service) Deliver(ctx context.Context, notificationID, channel string, generation, retryAttempt int32) error {
+	if retryAttempt < 1 {
+		retryAttempt = 1
+	}
+	notification, claimed, err := s.store.ClaimDelivery(ctx, notificationID, channel, generation, retryAttempt, s.timeout.Seconds()+30)
 	if err != nil {
 		return fmt.Errorf("claim %s delivery: %w", channel, err)
 	}
@@ -121,15 +156,20 @@ func (s *Service) Deliver(ctx context.Context, notificationID, channel string) e
 	if sendErr != nil {
 		status, errorMessage = "failed", sendErr.Error()
 	}
-	if err := s.store.CompleteDelivery(ctx, notification.ID, attempt, status, provider, providerMessageID, errorMessage); err != nil {
+	if err := s.store.CompleteDelivery(ctx, notification, status, provider, providerMessageID, errorMessage, s.retryPolicy); err != nil {
 		return fmt.Errorf("record %s delivery result: %w", channel, err)
 	}
 	if sendErr != nil {
-		s.logger.Error("notification delivery failed", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", attempt, "error", sendErr)
+		s.logger.Error("notification delivery failed", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", notification.RetryAttempt, "error", sendErr)
 	} else {
-		s.logger.Info("notification delivered", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", attempt, "provider_message_id", providerMessageID)
+		s.logger.Info("notification delivered", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", notification.RetryAttempt, "provider_message_id", providerMessageID)
 	}
 	return nil
+}
+
+// RetryFailed starts a fresh retry generation and leaves historical attempts intact.
+func (s *Service) RetryFailed(ctx context.Context, notificationID string) error {
+	return s.store.RetryFailedNotification(ctx, notificationID)
 }
 
 type InAppStore interface {

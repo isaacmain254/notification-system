@@ -45,11 +45,15 @@ func uuidText(id pgtype.UUID) string {
 }
 
 func outboxPublishing(message sqlc.OutboxMessage) amqp.Publishing {
+	typ := message.MessageType
+	if typ == DeliveryRetryType {
+		typ = DeliveryMessageType
+	}
 	return amqp.Publishing{
 		ContentType:  "application/json",
 		DeliveryMode: amqp.Persistent,
 		MessageId:    uuidText(message.ID),
-		Type:         message.MessageType,
+		Type:         typ,
 		Timestamp:    time.Now().UTC(),
 		Body:         message.Payload,
 	}
@@ -61,6 +65,10 @@ func outboxExchange(messageType string) (string, error) {
 		return EventsExchange, nil
 	case DeliveryMessageType:
 		return DeliveryExchange, nil
+	case DeliveryRetryType:
+		return RetryExchange, nil
+	case DeadLetterMessageType:
+		return DeadLetterExchange, nil
 	default:
 		return "", fmt.Errorf("unsupported outbox message type %q", messageType)
 	}
@@ -117,7 +125,7 @@ func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store Ou
 		}
 		ch, err := conn.Channel()
 		if err == nil {
-			err = declareTopology(ch)
+			err = declareTopology(ch, cfg.DeliveryRetryDelays)
 		}
 		var publisher *confirmedPublisher
 		if err == nil {

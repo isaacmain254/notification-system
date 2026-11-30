@@ -3,10 +3,12 @@ package delivery
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/isaacmain254/notification-system/internal/config"
@@ -14,21 +16,30 @@ import (
 )
 
 type MessageHandler interface {
-	Deliver(context.Context, string, string) error
+	Deliver(context.Context, string, string, int32, int32) error
 }
+
+var ErrInvalidDeliveryMessage = errors.New("invalid delivery message")
 
 func handleMessage(ctx context.Context, handler MessageHandler, channel string, delivery amqp.Delivery) error {
 	if delivery.Type != messaging.DeliveryMessageType {
-		return fmt.Errorf("unexpected delivery message type %q", delivery.Type)
+		return fmt.Errorf("%w: unexpected delivery message type %q", ErrInvalidDeliveryMessage, delivery.Type)
 	}
 	var message messaging.DeliveryMessage
 	if err := json.Unmarshal(delivery.Body, &message); err != nil {
-		return fmt.Errorf("decode delivery message: %w", err)
+		return fmt.Errorf("%w: decode delivery message: %v", ErrInvalidDeliveryMessage, err)
 	}
-	if message.Version != 1 || message.NotificationID == "" || message.Channel != channel {
-		return fmt.Errorf("unsupported or incomplete %s delivery message", channel)
+	if message.Version != 1 || message.NotificationID == "" || message.Channel != channel || message.Generation < 0 || message.Attempt < 0 {
+		return fmt.Errorf("%w: unsupported or incomplete %s delivery message", ErrInvalidDeliveryMessage, channel)
 	}
-	if err := handler.Deliver(ctx, message.NotificationID, channel); err != nil {
+	var notificationID pgtype.UUID
+	if err := notificationID.Scan(message.NotificationID); err != nil {
+		return fmt.Errorf("%w: invalid notification ID", ErrInvalidDeliveryMessage)
+	}
+	if message.Attempt == 0 {
+		message.Attempt = 1
+	}
+	if err := handler.Deliver(ctx, message.NotificationID, channel, message.Generation, message.Attempt); err != nil {
 		return fmt.Errorf("deliver notification %s: %w", message.NotificationID, err)
 	}
 	return nil
@@ -58,7 +69,7 @@ func RunConsumer(ctx context.Context, cfg config.RabbitmqConfig, channel string,
 		}
 		ch, err := conn.Channel()
 		if err == nil {
-			err = messaging.DeclareTopologyForWorker(ch)
+			err = messaging.DeclareTopologyForWorker(ch, cfg.DeliveryRetryDelays)
 		}
 		if err == nil {
 			err = ch.Qos(prefetch, 0, false)
@@ -98,6 +109,19 @@ func RunConsumer(ctx context.Context, cfg config.RabbitmqConfig, channel string,
 				}
 				if err := handleMessage(ctx, handler, channel, msg); err != nil {
 					logger.Error("deliver notification", "channel", channel, "message_id", msg.MessageId, "error", err)
+					if errors.Is(err, ErrInvalidDeliveryMessage) {
+						if deadErr := messaging.DeadLetter(ctx, cfg, msg, err.Error()); deadErr != nil {
+							logger.Error("dead-letter invalid delivery message", "channel", channel, "message_id", msg.MessageId, "error", deadErr)
+							if nackErr := msg.Nack(false, true); nackErr != nil {
+								connected = false
+							}
+							continue
+						}
+						if ackErr := msg.Ack(false); ackErr != nil {
+							connected = false
+						}
+						continue
+					}
 					timer := time.NewTimer(time.Second)
 					select {
 					case <-ctx.Done():

@@ -26,6 +26,7 @@ type DeliveryAttempt struct {
 	ProviderMessageID pgtype.Text
 	ErrorMessage      pgtype.Text
 	AttemptedAt       pgtype.Timestamptz
+	RetryGeneration   int32
 }
 
 type Event struct {
@@ -52,6 +53,7 @@ type Notification struct {
 	ReadAt          pgtype.Timestamptz
 	CreatedAt       pgtype.Timestamptz
 	UpdatedAt       pgtype.Timestamptz
+	RetryGeneration int32
 }
 
 type OutboxMessage struct {

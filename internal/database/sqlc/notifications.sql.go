@@ -14,7 +14,7 @@ import (
 const createNotification = `-- name: CreateNotification :one
 INSERT INTO notifications (event_id, recipient_id, channel, status, rendered_subject, rendered_body)
 VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at
+RETURNING id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at, retry_generation
 `
 
 type CreateNotificationParams struct {
@@ -47,12 +47,13 @@ func (q *Queries) CreateNotification(ctx context.Context, arg CreateNotification
 		&i.ReadAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryGeneration,
 	)
 	return i, err
 }
 
 const getNotificationByID = `-- name: GetNotificationByID :one
-SELECT id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at FROM notifications WHERE id = $1
+SELECT id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at, retry_generation FROM notifications WHERE id = $1
 `
 
 func (q *Queries) GetNotificationByID(ctx context.Context, id pgtype.UUID) (Notification, error) {
@@ -69,12 +70,13 @@ func (q *Queries) GetNotificationByID(ctx context.Context, id pgtype.UUID) (Noti
 		&i.ReadAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.RetryGeneration,
 	)
 	return i, err
 }
 
 const listNotificationsForRecipient = `-- name: ListNotificationsForRecipient :many
-SELECT id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at FROM notifications
+SELECT id, event_id, recipient_id, channel, status, rendered_subject, rendered_body, read_at, created_at, updated_at, retry_generation FROM notifications
 WHERE recipient_id = $1
 ORDER BY created_at DESC
 LIMIT $2 OFFSET $3
@@ -106,6 +108,7 @@ func (q *Queries) ListNotificationsForRecipient(ctx context.Context, arg ListNot
 			&i.ReadAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.RetryGeneration,
 		); err != nil {
 			return nil, err
 		}

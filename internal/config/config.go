@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 )
 
 type ServiceConfig struct {
@@ -25,12 +27,14 @@ type DatabaseConfig struct {
 }
 
 type RabbitmqConfig struct {
-	Host      string
-	Port      int
-	User      string
-	Password  string
-	Prefetch  int
-	BatchSize int
+	Host                string
+	Port                int
+	User                string
+	Password            string
+	Prefetch            int
+	BatchSize           int
+	DeliveryRetryDelays []time.Duration
+	MaxDeliveryAttempts int
 }
 
 type SMTPConfig struct {
@@ -92,6 +96,14 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxDeliveryAttempts, err := getEnvInt("DELIVERY_MAX_ATTEMPTS", DefaultDeliveryMaxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	deliveryRetryDelays, err := parseDurations(getEnv("DELIVERY_RETRY_DELAYS", DefaultDeliveryRetryDelays))
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		Service: ServiceConfig{
@@ -113,12 +125,14 @@ func LoadConfig() (*Config, error) {
 		},
 
 		Rabbitmq: RabbitmqConfig{
-			Host:      getEnv("RABBITMQ_HOST", DefaultRabbitmqHost),
-			Port:      rabbitmqPort,
-			User:      getEnv("RABBITMQ_USER", DefaultRabbitmqUser),
-			Password:  getEnv("RABBITMQ_PASSWORD", DefaultRabbitmqPassword),
-			Prefetch:  rabbitmqPrefetch,
-			BatchSize: outboxBatchSize,
+			Host:                getEnv("RABBITMQ_HOST", DefaultRabbitmqHost),
+			Port:                rabbitmqPort,
+			User:                getEnv("RABBITMQ_USER", DefaultRabbitmqUser),
+			Password:            getEnv("RABBITMQ_PASSWORD", DefaultRabbitmqPassword),
+			Prefetch:            rabbitmqPrefetch,
+			BatchSize:           outboxBatchSize,
+			DeliveryRetryDelays: deliveryRetryDelays,
+			MaxDeliveryAttempts: maxDeliveryAttempts,
 		},
 		SMTP: SMTPConfig{
 			Host: getEnv("SMTP_HOST", DefaultSMTPHost), Port: smtpPort,
@@ -169,6 +183,23 @@ func (c *Config) Validate() error {
 	if c.Rabbitmq.Prefetch < 1 || c.Rabbitmq.BatchSize < 1 {
 		return fmt.Errorf("RABBITMQ_PREFETCH and OUTBOX_BATCH_SIZE must be positive")
 	}
+	if c.Rabbitmq.MaxDeliveryAttempts < 1 || c.Rabbitmq.MaxDeliveryAttempts > 20 {
+		return fmt.Errorf("DELIVERY_MAX_ATTEMPTS must be between 1 and 20")
+	}
+	if len(c.Rabbitmq.DeliveryRetryDelays) != c.Rabbitmq.MaxDeliveryAttempts-1 {
+		return fmt.Errorf("DELIVERY_RETRY_DELAYS must contain DELIVERY_MAX_ATTEMPTS - 1 durations")
+	}
+	for i, delay := range c.Rabbitmq.DeliveryRetryDelays {
+		if delay < time.Millisecond {
+			return fmt.Errorf("DELIVERY_RETRY_DELAYS values must be at least 1ms")
+		}
+		if i > 0 && delay <= c.Rabbitmq.DeliveryRetryDelays[i-1] {
+			return fmt.Errorf("DELIVERY_RETRY_DELAYS must be strictly increasing")
+		}
+		if delay > 24*time.Hour {
+			return fmt.Errorf("DELIVERY_RETRY_DELAYS values must not exceed 24h")
+		}
+	}
 	if c.SMTP.Host == "" || c.SMTP.From == "" {
 		return fmt.Errorf("SMTP_HOST and SMTP_FROM must not be empty")
 	}
@@ -188,4 +219,20 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("PROVIDER_TIMEOUT_SECONDS must be between 1 and 300")
 	}
 	return nil
+}
+
+func parseDurations(value string) ([]time.Duration, error) {
+	if strings.TrimSpace(value) == "" {
+		return []time.Duration{}, nil
+	}
+	parts := strings.Split(value, ",")
+	durations := make([]time.Duration, 0, len(parts))
+	for _, part := range parts {
+		duration, err := time.ParseDuration(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("DELIVERY_RETRY_DELAYS contains invalid duration %q: %w", part, err)
+		}
+		durations = append(durations, duration)
+	}
+	return durations, nil
 }

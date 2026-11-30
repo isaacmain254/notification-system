@@ -95,19 +95,28 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM notifications WHERE event_id = $1 AND channel = 'sms'`, event.ID).Scan(&smsID); err != nil {
 		t.Fatal(err)
 	}
-	if _, attempt, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 60); err != nil || !claimed || attempt != 1 {
-		t.Fatalf("claim email delivery = attempt %d claimed %t error %v", attempt, claimed, err)
+	emailNotification, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60)
+	if err != nil || !claimed || emailNotification.AttemptNumber != 1 {
+		t.Fatalf("claim email delivery = %#v claimed %t error %v", emailNotification, claimed, err)
 	}
-	if _, _, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 60); !errors.Is(err, delivery.ErrDeliveryInProgress) || claimed {
+	if _, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60); !errors.Is(err, delivery.ErrDeliveryInProgress) || claimed {
 		t.Fatalf("duplicate email claim = claimed %t error %v; want in-progress error", claimed, err)
 	}
-	if err := repo.CompleteDelivery(ctx, emailID, 1, "succeeded", "smtp", "<mail-id>", ""); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE notifications SET updated_at=now()-interval '2 minutes' WHERE id=$1`, emailID); err != nil {
 		t.Fatal(err)
 	}
-	if _, attempt, claimed, err := repo.ClaimDelivery(ctx, smsID, "sms", 60); err != nil || !claimed || attempt != 1 {
-		t.Fatalf("claim SMS delivery = attempt %d claimed %t error %v", attempt, claimed, err)
+	recovered, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60)
+	if err != nil || !claimed {
+		t.Fatalf("reclaim expired delivery lease = claimed %t error %v", claimed, err)
 	}
-	if err := repo.CompleteDelivery(ctx, smsID, 1, "failed", "mock-sms", "", "simulated provider failure"); err != nil {
+	if err := repo.CompleteDelivery(ctx, recovered, "succeeded", "smtp", "<mail-id>", "", delivery.DefaultRetryPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	smsNotification, claimed, err := repo.ClaimDelivery(ctx, smsID, "sms", 0, 1, 60)
+	if err != nil || !claimed || smsNotification.AttemptNumber != 1 {
+		t.Fatalf("claim SMS delivery = %#v claimed %t error %v", smsNotification, claimed, err)
+	}
+	if err := repo.CompleteDelivery(ctx, smsNotification, "failed", "mock-sms", "", "simulated provider failure", delivery.DefaultRetryPolicy()); err != nil {
 		t.Fatal(err)
 	}
 	var emailStatus, smsStatus, failure string
@@ -120,8 +129,43 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	if err := pool.QueryRow(ctx, `SELECT error_message FROM delivery_attempts WHERE notification_id = $1`, smsID).Scan(&failure); err != nil {
 		t.Fatal(err)
 	}
-	if emailStatus != "delivered" || smsStatus != "failed" || failure != "simulated provider failure" {
+	if emailStatus != "delivered" || smsStatus != "pending" || failure != "simulated provider failure" {
 		t.Fatalf("delivery statuses/errors = %q/%q/%q", emailStatus, smsStatus, failure)
+	}
+	for cycleAttempt := int32(2); cycleAttempt <= 5; cycleAttempt++ {
+		notification, claimed, err := repo.ClaimDelivery(ctx, smsID, "sms", 0, cycleAttempt, 60)
+		if err != nil || !claimed || notification.AttemptNumber != cycleAttempt {
+			t.Fatalf("claim retry %d = %#v claimed=%t error=%v", cycleAttempt, notification, claimed, err)
+		}
+		if err := repo.CompleteDelivery(ctx, notification, "failed", "mock-sms", "", "simulated provider failure", delivery.DefaultRetryPolicy()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM notifications WHERE id=$1`, smsID).Scan(&smsStatus); err != nil {
+		t.Fatal(err)
+	}
+	if smsStatus != "failed" {
+		t.Fatalf("exhausted SMS status = %q, want failed", smsStatus)
+	}
+	var retryOutboxCount, deadOutboxCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM outbox_messages WHERE aggregate_id=$1 AND message_type=$2`, smsID, "notification.retry").Scan(&retryOutboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM outbox_messages WHERE aggregate_id=$1 AND message_type=$2`, smsID, "notification.dead").Scan(&deadOutboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if retryOutboxCount != 4 || deadOutboxCount != 1 {
+		t.Fatalf("retry/dead-letter outbox = %d/%d, want 4/1", retryOutboxCount, deadOutboxCount)
+	}
+	if err := repo.RetryFailedNotification(ctx, smsID); err != nil {
+		t.Fatalf("manual retry: %v", err)
+	}
+	manual, claimed, err := repo.ClaimDelivery(ctx, smsID, "sms", 1, 1, 60)
+	if err != nil || !claimed || manual.AttemptNumber != 6 {
+		t.Fatalf("claim manual retry = %#v claimed=%t error=%v", manual, claimed, err)
+	}
+	if err := repo.CompleteDelivery(ctx, manual, "succeeded", "mock-sms", "mock-manual", "", delivery.DefaultRetryPolicy()); err != nil {
+		t.Fatal(err)
 	}
 
 	badEvent, err := repo.CreateEvent(ctx, sqlc.CreateEventParams{

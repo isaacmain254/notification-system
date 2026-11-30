@@ -63,6 +63,7 @@ func TestOutboxPublishingIsPersistentAndIdentified(t *testing.T) {
 func TestOutboxMessageTypesSelectTheirExchanges(t *testing.T) {
 	for kind, want := range map[string]string{
 		EventReceivedType: EventsExchange, DeliveryMessageType: DeliveryExchange,
+		DeliveryRetryType: RetryExchange, DeadLetterMessageType: DeadLetterExchange,
 	} {
 		got, err := outboxExchange(kind)
 		if err != nil || got != want {
@@ -71,6 +72,10 @@ func TestOutboxMessageTypesSelectTheirExchanges(t *testing.T) {
 	}
 	if _, err := outboxExchange("unknown"); err == nil {
 		t.Fatal("unknown outbox type unexpectedly accepted")
+	}
+	retryPublishing := outboxPublishing(sqlc.OutboxMessage{MessageType: DeliveryRetryType})
+	if retryPublishing.Type != DeliveryMessageType {
+		t.Fatalf("retry wire type = %q, want %q", retryPublishing.Type, DeliveryMessageType)
 	}
 }
 
@@ -85,13 +90,13 @@ func TestHandleEventPersistsStatusAndAcceptsDuplicate(t *testing.T) {
 		calls := 0
 		err := handleEvent(context.Background(), eventStoreFunc(func(_ context.Context, id string) error {
 			calls++
-			if id != "event-id" {
+			if id != "00000000-0000-0000-0000-000000000001" {
 				t.Fatalf("event ID = %q", id)
 			}
 			return nil
 		}), amqp.Delivery{
 			Type: EventReceivedType,
-			Body: []byte(`{"version":1,"event_id":"event-id"}`),
+			Body: []byte(`{"version":1,"event_id":"00000000-0000-0000-0000-000000000001"}`),
 		})
 		if err != nil {
 			t.Fatalf("handle event: %v", err)

@@ -1,85 +1,96 @@
 # Notification System
 
-## Local PostgreSQL development
+A Go service that accepts application events and asynchronously delivers email, SMS, and in-app notifications.
 
-Copy `.env.example` to `.env` and adjust the development credentials if needed. Docker Compose reads `.env`; Go reads process environment variables and does not load `.env` files itself. Mailpit receives development email over SMTP on port `1025`; its inbox UI is available at `http://localhost:8025`.
+- API-key authentication and idempotent event ingestion.
+- Transactional outbox with asynchronous RabbitMQ processing.
+- Per-application templates, delivery retries, and notification status tracking.
 
-```powershell
-Copy-Item .env.example .env
-docker compose up -d postgres rabbitmq mailpit
-go run ./cmd/migrate
-go run ./cmd/api
+## Architecture
+
+```text
+Client → API → PostgreSQL + outbox → RabbitMQ → worker → email / SMS / in-app
 ```
 
-The database listens on the configured `DB_PORT` (default `5432`), RabbitMQ on `RABBITMQ_PORT` (default `5672`), and its management UI on port `15672`. The API listens on `SERVICE_PORT` (default `5000`) and verifies the database connection at startup. Start `go run ./cmd/worker` in a second terminal to publish outbox messages, process events, and deliver email and mock SMS. SMTP defaults target Mailpit locally; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, optional `SMTP_USERNAME`/`SMTP_PASSWORD`, and `SMTP_TLS_MODE` (`none`, `starttls`, or `implicit`) for another SMTP server. Delivery failures are retried up to `DELIVERY_MAX_ATTEMPTS` (default 5), with delays from `DELIVERY_RETRY_DELAYS` (default `5s,30s,2m,5m`) and are sent to RabbitMQ's dead-letter queue after exhaustion. The number of retry delays must be one fewer than the max attempts. The worker retries RabbitMQ connections while the broker is unavailable.
+The API and worker are separate processes from the same modular monolith. PostgreSQL is the source of truth; the transactional outbox prevents accepted events from being lost when RabbitMQ is unavailable. Processing is at-least-once, so database operations are idempotent. Exactly-once delivery to an external provider cannot be guaranteed if a worker crashes after the provider accepts a message.
 
-Useful Make targets are `make db-up`, `make rabbitmq-up`, `make infra-up`, `make db-down`, `make migrate-up`, `make migrate-down`, `make sqlc`, `make test`, `make test-race`, `make test-integration`, and `make vet`. The `migrate-down` target drops the current schema migration; use it only with disposable development data.
+For local development, email goes to Mailpit and SMS uses a mock provider. API keys are stored as hashes and shown only once by the registration command. The API contract is documented in [`api/openapi.yaml`](api/openapi.yaml).
 
-## SQL generation and integration tests
+## Quick start
 
-Install sqlc, then run `make sqlc` after changing a migration or query. Generated files are under `internal/database/sqlc` and should not be edited by hand.
+Requirements: Docker with the Compose plugin. Copy the example environment file and start the complete stack:
 
-Integration tests start isolated PostgreSQL and RabbitMQ containers with Testcontainers, and apply migrations automatically. Docker must be running. You can point tests at existing dedicated services by setting `TEST_DATABASE_URL` and/or `TEST_RABBITMQ_URL`; when a URL is provided, that service is not started by Testcontainers. An existing test database must already have the project migrations applied.
-
-```powershell
-go test -tags=integration ./...
+```sh
+cp .env.example .env
+docker compose up --build -d
+docker compose ps
+# Wait until api and worker report healthy.
+curl -fsS http://localhost:5000/health
+curl -fsS http://localhost:5000/ready
 ```
 
-The tests use unique application and event IDs and clean up their database rows after each run.
+Compose starts PostgreSQL, RabbitMQ, Mailpit, runs database migrations, then starts the API and worker. Containers use Compose service names to reach one another. Published ports bind to localhost by default.
+If a default host port is already in use, change its value in `.env`.
 
-RabbitMQ integration tests verify confirmed publishing, unroutable-message detection, redelivery after a negative acknowledgement, retry TTL routing, and the complete event-to-delivery flow.
+Register an application; save the printed API key because it is not shown again:
 
-```powershell
-go test -tags=integration ./internal/messaging
+```sh
+make register-app name=orders-service
 ```
 
-Set `TEST_RABBITMQ_URL` to use an existing dedicated broker instead of a container.
+Create templates for the channels you want to test, then submit an event. This example enables email, mock SMS, and in-app delivery:
 
-## Logs and metrics
+```sh
+export API_KEY='<paste-api-key>'
 
-The API and worker write structured JSON logs. Request IDs are added by HTTP middleware; event and notification identifiers, channel, provider, and attempt number are included where available. API keys, recipient contact details, and full event payloads are not logged.
+curl -fsS -X POST http://localhost:5000/api/v1/templates \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"event_type":"order.created","channel":"email","subject":"Order {{.Data.order_id}}","body":"<p>Thanks for your order {{.Data.order_id}}</p>"}'
 
-Prometheus metrics are served on private loopback addresses by default:
+curl -fsS -X POST http://localhost:5000/api/v1/templates \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"event_type":"order.created","channel":"sms","body":"Order {{.Data.order_id}} confirmed"}'
 
-- API: `http://127.0.0.1:9090/metrics`
-- Worker: `http://127.0.0.1:9091/metrics`
+curl -fsS -X POST http://localhost:5000/api/v1/templates \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"event_type":"order.created","channel":"inapp","body":"Order {{.Data.order_id}} confirmed"}'
 
-Change `API_METRICS_ADDR` or `WORKER_METRICS_ADDR` to bind a different interface for a scraper. These are separate process-local registries, so scrape both: ingestion is counted in the API process, while processing, delivery, queue timing, outbox backlog, and `worker_up` are observed by the worker. Labels use bounded values such as channel and outcome; resource IDs are intentionally not metric labels.
-
-## Register an integrating application
-
-Create an application from a trusted operator shell. The generated API key is printed once; store it in the integrating application's secret manager because the service persists only its SHA-256 hash.
-
-```powershell
-go run ./cmd/register-app -name "orders-service"
+curl -fsS -X POST http://localhost:5000/api/v1/events \
+  -H "X-API-Key: $API_KEY" \
+  -H 'Idempotency-Key: order-123-created' \
+  -H 'Content-Type: application/json' \
+  -d '{"event_type":"order.created","recipient":{"external_user_id":"user-123","email":"customer@example.com","phone":"+254700000000"},"data":{"order_id":"ORD-123"}}'
 ```
 
-Submit an event with the returned key and an idempotency key. Repeating the same request and key returns the original event ID; reusing that key for changed content returns `409`.
+Check `http://localhost:8025` for the email and run `make logs` to see the mock SMS result. Retrieve the in-app notification with:
 
-```powershell
-curl.exe -X POST http://localhost:5000/api/v1/events `
-  -H "X-API-Key: <api-key>" `
-  -H "Idempotency-Key: order-123-created" `
-  -H "Content-Type: application/json" `
-  -d '{"event_type":"order.created","recipient":{"external_user_id":"user-123","email":"customer@example.com"},"data":{"order_id":"ORD-123","amount":2500,"currency":"KES"}}'
+```sh
+curl -fsS 'http://localhost:5000/api/v1/notifications?external_user_id=user-123&channel=inapp' \
+  -H "X-API-Key: $API_KEY"
 ```
 
-## Notification management API
+## Commands
 
-All `/api/v1` endpoints require the application's `X-API-Key`. The authenticated application owns every event and template resource. Notification endpoints also require `external_user_id` so records are scoped to one of that application's recipients.
+| Command | Purpose |
+|---|---|
+| `make up` / `make down` | Start or stop the Compose stack; volumes are preserved |
+| `make logs` | Follow API and worker logs |
+| `make register-app name=...` | Register an application in the running stack |
+| `make sqlc` | Generate database code using the Compose SQLC tool |
+| `make test` / `make test-integration` | Run unit tests or Docker-backed integration tests |
+| `make vet` / `make fmt` | Run Go static checks or format source |
 
-- Events: `POST /api/v1/events`, `GET /api/v1/events/{id}`
-- Templates: `POST/GET /api/v1/templates`, `GET/PATCH/DELETE /api/v1/templates/{id}`
-- Notifications: `GET /api/v1/notifications`, `GET /api/v1/notifications/{id}`, `PATCH /api/v1/notifications/{id}/read`, `POST /api/v1/notifications/{id}/retry`
-- Health: `GET /health` (liveness), `GET /ready` (PostgreSQL readiness)
+Go is required for tests and development. Integration tests also require Docker; Testcontainers starts isolated PostgreSQL and RabbitMQ services. Run `docker compose down -v` only when you intentionally want to delete the persisted local database and broker data.
 
-Create one template per event type and channel. Supported channels are `email`, `sms`, and `inapp`. Template variables use `.Data` and `.Recipient`, for example `{{.Data.order_id}}` and `{{.Recipient.email}}`. Deleting a template deactivates it; it can be reactivated with `PATCH` using `{"is_active":true}`. A duplicate application/event/channel combination returns `409`.
+## Operations and trade-offs
 
-List a recipient's in-app notifications with optional pagination and filters:
-
-```powershell
-curl.exe "http://localhost:5000/api/v1/notifications?external_user_id=user-123&limit=20&offset=0&channel=inapp&status=pending" `
-  -H "X-API-Key: <api-key>"
-```
-
-The notification list defaults to 20 results and accepts limits up to 100. Mark an in-app notification read or request a retry for an eligible failed email/SMS notification by adding `?external_user_id=user-123` to the corresponding URL. Manual retries are queued asynchronously. The complete request/response contract is in [`api/openapi.yaml`](api/openapi.yaml).
+- Health: `http://localhost:5000/health`; readiness: `http://localhost:5000/ready`
+- Metrics: API at `http://localhost:9090/metrics`, worker at `http://localhost:9091/metrics`
+- RabbitMQ UI: `http://localhost:15672`; Mailpit: `http://localhost:8025`
+- A duplicate idempotency key with changed event data returns `409`.
+- One template is allowed per application, event type, and channel. Deleting a template deactivates it.
+- The initial event contract supports one recipient. SMS is mocked locally; a real provider can be added behind the existing interface.
+- The Compose credentials are for local development, not public deployment.

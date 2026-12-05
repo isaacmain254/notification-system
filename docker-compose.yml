@@ -1,3 +1,9 @@
+x-app-image: &app-image
+  image: notification-system:local
+  build:
+    context: .
+    dockerfile: Dockerfile
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,15 +13,141 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-password}
       POSTGRES_DB: ${DB_NAME:-notification-system}
     ports:
-      - "${DB_PORT:-5432}:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 5
       start_period: 5s
+
+  migrate:
+    <<: *app-image
+    command: ["/app/migrate"]
+    restart: "no"
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-notification-system}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-password}
+      DB_SSL_MODE: ${DB_SSL_MODE:-disable}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-25}
+      DB_MIN_CONNS: ${DB_MIN_CONNS:-2}
+      DB_MAX_CONN_IDLE_TIME: ${DB_MAX_CONN_IDLE_TIME:-5}
+      DB_MAX_CONN_LIFETIME: ${DB_MAX_CONN_LIFETIME:-30}
+      API_METRICS_ADDR: 127.0.0.1:9090
+      WORKER_METRICS_ADDR: 127.0.0.1:9091
+      DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-5}
+      DELIVERY_RETRY_DELAYS: ${DELIVERY_RETRY_DELAYS:-5s,30s,2m,5m}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app-image
+    command: ["/app/api"]
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: ${SERVICE_NAME:-notification-system}
+      SERVICE_ENVIRONMENT: ${SERVICE_ENVIRONMENT:-development}
+      SERVICE_PORT: "5000"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-notification-system}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-password}
+      DB_SSL_MODE: ${DB_SSL_MODE:-disable}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-25}
+      DB_MIN_CONNS: ${DB_MIN_CONNS:-2}
+      DB_MAX_CONN_IDLE_TIME: ${DB_MAX_CONN_IDLE_TIME:-5}
+      DB_MAX_CONN_LIFETIME: ${DB_MAX_CONN_LIFETIME:-30}
+      API_METRICS_ADDR: 0.0.0.0:9090
+      WORKER_METRICS_ADDR: 0.0.0.0:9091
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER:-notification}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-notification-dev-password}
+      RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-10}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-50}
+      DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-5}
+      DELIVERY_RETRY_DELAYS: ${DELIVERY_RETRY_DELAYS:-5s,30s,2m,5m}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-notifications@localhost}
+      SMTP_TLS_MODE: ${SMTP_TLS_MODE:-none}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-15}
+    ports:
+      - "127.0.0.1:${SERVICE_PORT:-5000}:5000"
+      - "127.0.0.1:${API_METRICS_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:5000/health && wget -q --spider http://127.0.0.1:5000/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    <<: *app-image
+    command: ["/app/worker"]
+    restart: unless-stopped
+    environment:
+      SERVICE_NAME: ${SERVICE_NAME:-notification-system}
+      SERVICE_ENVIRONMENT: ${SERVICE_ENVIRONMENT:-development}
+      SERVICE_PORT: "5000"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-notification-system}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-password}
+      DB_SSL_MODE: ${DB_SSL_MODE:-disable}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-25}
+      DB_MIN_CONNS: ${DB_MIN_CONNS:-2}
+      DB_MAX_CONN_IDLE_TIME: ${DB_MAX_CONN_IDLE_TIME:-5}
+      DB_MAX_CONN_LIFETIME: ${DB_MAX_CONN_LIFETIME:-30}
+      API_METRICS_ADDR: 0.0.0.0:9090
+      WORKER_METRICS_ADDR: 0.0.0.0:9091
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_USER:-notification}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-notification-dev-password}
+      RABBITMQ_PREFETCH: ${RABBITMQ_PREFETCH:-10}
+      OUTBOX_BATCH_SIZE: ${OUTBOX_BATCH_SIZE:-50}
+      DELIVERY_MAX_ATTEMPTS: ${DELIVERY_MAX_ATTEMPTS:-5}
+      DELIVERY_RETRY_DELAYS: ${DELIVERY_RETRY_DELAYS:-5s,30s,2m,5m}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-notifications@localhost}
+      SMTP_TLS_MODE: ${SMTP_TLS_MODE:-none}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-15}
+    ports:
+      - "127.0.0.1:${WORKER_METRICS_PORT:-9091}:9091"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:9091/metrics | grep -q '^worker_up 1$'"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   rabbitmq:
     image: rabbitmq:4-management-alpine
@@ -24,8 +156,8 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-notification}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-notification-dev-password}
     ports:
-      - "${RABBITMQ_PORT:-5672}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
@@ -39,8 +171,21 @@ services:
     image: axllent/mailpit:v1.22
     restart: unless-stopped
     ports:
-      - "${MAILPIT_SMTP_PORT:-1025}:1025"
-      - "${MAILPIT_UI_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "127.0.0.1:${MAILPIT_UI_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  sqlc:
+    image: sqlc/sqlc:1.31.1
+    profiles: ["tools"]
+    working_dir: /src
+    volumes:
+      - .:/src
 
 volumes:
   postgres_data:

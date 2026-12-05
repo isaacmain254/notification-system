@@ -1,49 +1,29 @@
-.PHONY: db-up rabbitmq-up mailpit-up infra-up db-down run-api run-worker register-app migrate-up migrate-down sqlc test test-race test-integration vet fmt
+.PHONY: up down logs register-app sqlc test test-integration vet fmt
 
-db-up:
-	docker compose up -d postgres
+up:
+	docker compose up --build -d
 
-rabbitmq-up:
-	docker compose up -d rabbitmq
-
-mailpit-up:
-	docker compose up -d mailpit
-
-infra-up:
-	docker compose up -d postgres rabbitmq mailpit
-
-db-down:
+down:
 	docker compose down
 
-run-api:
-	go run ./cmd/api
-
-run-worker:
-	go run ./cmd/worker
+logs:
+	docker compose logs -f api worker
 
 register-app:
-	go run ./cmd/register-app -name "$(name)"
-
-migrate-up:
-	go run ./cmd/migrate
-
-migrate-down:
-	go run ./cmd/migrate down
+	@test -n "$(name)" || { echo "Usage: make register-app name=orders-service" >&2; exit 2; }
+	docker compose run --rm --no-deps api /app/register-app -name "$(name)"
 
 sqlc:
-	sqlc generate -f sqlc.yml
+	docker compose --profile tools run --rm --no-deps --user "$$(id -u):$$(id -g)" sqlc generate -f sqlc.yml
 
 test:
 	go test ./...
 
-test-race:
-	go test -race ./...
-
 test-integration:
-	go test -tags=integration ./internal/...
+	go test -tags=integration ./...
 
 vet:
 	go vet ./...
 
 fmt:
-	gofmt -w $$(go list -f '{{ join .GoFiles " " }}' ./...)
+	find cmd internal -type f -name '*.go' -exec gofmt -w {} +

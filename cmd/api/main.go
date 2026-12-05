@@ -38,7 +38,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              ":" + cfg.Service.Port,
-		Handler:           apphttp.NewRouter(repository, events.NewService(repository), logger),
+		Handler:           apphttp.NewRouter(repository, events.NewService(repository), logger, repository),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

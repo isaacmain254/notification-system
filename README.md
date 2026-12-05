@@ -54,3 +54,23 @@ curl.exe -X POST http://localhost:5000/api/v1/events `
   -H "Content-Type: application/json" `
   -d '{"event_type":"order.created","recipient":{"external_user_id":"user-123","email":"customer@example.com"},"data":{"order_id":"ORD-123","amount":2500,"currency":"KES"}}'
 ```
+
+## Notification management API
+
+All `/api/v1` endpoints require the application's `X-API-Key`. The authenticated application owns every event and template resource. Notification endpoints also require `external_user_id` so records are scoped to one of that application's recipients.
+
+- Events: `POST /api/v1/events`, `GET /api/v1/events/{id}`
+- Templates: `POST/GET /api/v1/templates`, `GET/PATCH/DELETE /api/v1/templates/{id}`
+- Notifications: `GET /api/v1/notifications`, `GET /api/v1/notifications/{id}`, `PATCH /api/v1/notifications/{id}/read`, `POST /api/v1/notifications/{id}/retry`
+- Health: `GET /health` (liveness), `GET /ready` (PostgreSQL readiness)
+
+Create one template per event type and channel. Supported channels are `email`, `sms`, and `inapp`. Template variables use `.Data` and `.Recipient`, for example `{{.Data.order_id}}` and `{{.Recipient.email}}`. Deleting a template deactivates it; it can be reactivated with `PATCH` using `{"is_active":true}`. A duplicate application/event/channel combination returns `409`.
+
+List a recipient's in-app notifications with optional pagination and filters:
+
+```powershell
+curl.exe "http://localhost:5000/api/v1/notifications?external_user_id=user-123&limit=20&offset=0&channel=inapp&status=pending" `
+  -H "X-API-Key: <api-key>"
+```
+
+The notification list defaults to 20 results and accepts limits up to 100. Mark an in-app notification read or request a retry for an eligible failed email/SMS notification by adding `?external_user_id=user-123` to the corresponding URL. Manual retries are queued asynchronously. The complete request/response contract is in [`api/openapi.yaml`](api/openapi.yaml).

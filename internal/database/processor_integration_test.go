@@ -57,7 +57,6 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 		{ApplicationID: app.ID, EventType: "order.created", Channel: "email", Subject: pgtype.Text{String: "Order {{.Data.order_id}}", Valid: true}, Body: "<p>{{.Data.order_id}}</p>", IsActive: true},
 		{ApplicationID: app.ID, EventType: "order.created", Channel: "sms", Body: "Order {{.Data.order_id}}", IsActive: true},
 		{ApplicationID: app.ID, EventType: "order.created", Channel: "inapp", Body: "Order {{.Data.order_id}}", IsActive: true},
-		{ApplicationID: app.ID, EventType: "order.created", Channel: "email", Subject: pgtype.Text{String: "inactive", Valid: true}, Body: "inactive", IsActive: false},
 	} {
 		if _, err := repo.CreateTemplate(ctx, tmpl); err != nil {
 			t.Fatal(err)
@@ -88,6 +87,30 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	if notificationCount != 3 || deliveryCount != 2 {
 		t.Fatalf("notifications/delivery outbox = %d/%d, want 3/2", notificationCount, deliveryCount)
 	}
+	inactiveEvent, err := repo.CreateEvent(ctx, sqlc.CreateEventParams{
+		ApplicationID: app.ID, RecipientID: recipient.ID, EventType: "order.inactive",
+		IdempotencyKey: suffix + "-inactive", Payload: []byte(`{"order_id":"ORD-10"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateTemplate(ctx, sqlc.CreateTemplateParams{
+		ApplicationID: app.ID, EventType: "order.inactive", Channel: "email",
+		Subject: pgtype.Text{String: "inactive", Valid: true}, Body: "inactive", IsActive: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inactiveID := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", inactiveEvent.ID.Bytes[0:4], inactiveEvent.ID.Bytes[4:6], inactiveEvent.ID.Bytes[6:8], inactiveEvent.ID.Bytes[8:10], inactiveEvent.ID.Bytes[10:16])
+	if err := processor.Process(ctx, inactiveID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notifications WHERE event_id = $1`, inactiveEvent.ID).Scan(&notificationCount); err != nil {
+		t.Fatal(err)
+	}
+	if notificationCount != 0 {
+		t.Fatalf("inactive template created %d notifications, want none", notificationCount)
+	}
+
 	var emailID, smsID string
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM notifications WHERE event_id = $1 AND channel = 'email'`, event.ID).Scan(&emailID); err != nil {
 		t.Fatal(err)

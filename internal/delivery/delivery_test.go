@@ -1,13 +1,18 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	"github.com/isaacmain254/notification-system/internal/observability"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -83,6 +88,50 @@ func TestDeliveryServiceRecordsSuccessAndSkipsDuplicates(t *testing.T) {
 	}
 	if store.completeCalls != 1 {
 		t.Fatalf("completion calls = %d, want duplicate skipped", store.completeCalls)
+	}
+}
+
+func TestDeliveryServiceRecordsDeliveryMetrics(t *testing.T) {
+	store := &storeStub{notification: Notification{
+		ID: "metric-notification", Email: "person@example.test", AttemptNumber: 1,
+	}, claimed: true}
+	metrics := observability.NewMetrics()
+	service := NewServiceWithPolicy(store, &emailStub{id: "smtp-id"}, nil, time.Second, DefaultRetryPolicy(), nil, metrics)
+	if err := service.Deliver(context.Background(), "metric-notification", "email", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, expected := range []string{
+		`notifications_delivered_total{channel="email"} 1`,
+		`delivery_attempts_total{channel="email",outcome="succeeded"} 1`,
+		"delivery_duration_seconds_count{channel=\"email\"} 1",
+	} {
+		if !strings.Contains(recorder.Body.String(), expected) {
+			t.Errorf("metrics output missing %q", expected)
+		}
+	}
+}
+
+func TestDeliveryFailureLogOmitsRecipientAndProviderErrorText(t *testing.T) {
+	const phone = "+254700000009"
+	const providerError = "rejected recipient " + phone
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	store := &storeStub{notification: Notification{
+		ID: "notification-private", Phone: phone, AttemptNumber: 1,
+	}, claimed: true}
+	service := NewServiceWithPolicy(store, nil, &smsStub{err: errors.New(providerError)},
+		time.Second, DefaultRetryPolicy(), logger)
+	if err := service.Deliver(context.Background(), "notification-private", "sms", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	output := logs.String()
+	if !strings.Contains(output, "notification-private") || !strings.Contains(output, "provider_error") {
+		t.Fatalf("delivery failure log missing safe diagnostic fields: %s", output)
+	}
+	if strings.Contains(output, phone) || strings.Contains(output, providerError) {
+		t.Fatalf("delivery failure log exposed recipient/provider error text: %s", output)
 	}
 }
 

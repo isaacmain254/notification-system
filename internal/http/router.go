@@ -6,12 +6,24 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 func NewRouter(lookup ApplicationKeyLookup, eventService EventSubmitter, logger *slog.Logger, management ...ManagementAPI) http.Handler {
+	return NewRouterWithMetrics(lookup, eventService, logger, nil, management...)
+}
+
+func NewRouterWithMetrics(
+	lookup ApplicationKeyLookup,
+	eventService EventSubmitter,
+	logger *slog.Logger,
+	metrics *observability.Metrics,
+	management ...ManagementAPI,
+) http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.Logger)
+	r.Use(requestLogging(logger))
 
 	var managementStore ManagementAPI
 	if len(management) > 0 {
@@ -25,7 +37,7 @@ func NewRouter(lookup ApplicationKeyLookup, eventService EventSubmitter, logger 
 	r.Get("/ready", managementHandler.Ready)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(ApplicationAuth(lookup, logger))
-		api.Post("/events", NewEventHandler(eventService, logger).ServeHTTP)
+		api.Post("/events", NewEventHandler(eventService, logger, metrics).ServeHTTP)
 		if managementStore == nil {
 			return
 		}

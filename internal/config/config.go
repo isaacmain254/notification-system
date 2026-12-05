@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -46,11 +47,17 @@ type SMTPConfig struct {
 	TLSMode  string
 }
 
+type MetricsConfig struct {
+	APIAddress    string
+	WorkerAddress string
+}
+
 type Config struct {
 	Service                ServiceConfig
 	Database               DatabaseConfig
 	Rabbitmq               RabbitmqConfig
 	SMTP                   SMTPConfig
+	Metrics                MetricsConfig
 	ProviderTimeoutSeconds int
 }
 
@@ -96,6 +103,10 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	metrics := MetricsConfig{
+		APIAddress:    getEnv("API_METRICS_ADDR", DefaultAPIMetricsAddr),
+		WorkerAddress: getEnv("WORKER_METRICS_ADDR", DefaultWorkerMetricsAddr),
+	}
 	maxDeliveryAttempts, err := getEnvInt("DELIVERY_MAX_ATTEMPTS", DefaultDeliveryMaxAttempts)
 	if err != nil {
 		return nil, err
@@ -139,6 +150,7 @@ func LoadConfig() (*Config, error) {
 			Username: getEnv("SMTP_USERNAME", ""), Password: getEnv("SMTP_PASSWORD", ""),
 			From: getEnv("SMTP_FROM", DefaultSMTPFrom), TLSMode: getEnv("SMTP_TLS_MODE", DefaultSMTPTLSMode),
 		},
+		Metrics:                metrics,
 		ProviderTimeoutSeconds: providerTimeout,
 	}
 	if err := cfg.Validate(); err != nil {
@@ -217,6 +229,24 @@ func (c *Config) Validate() error {
 	}
 	if c.ProviderTimeoutSeconds < 1 || c.ProviderTimeoutSeconds > 300 {
 		return fmt.Errorf("PROVIDER_TIMEOUT_SECONDS must be between 1 and 300")
+	}
+	if err := validateListenAddress("API_METRICS_ADDR", c.Metrics.APIAddress); err != nil {
+		return err
+	}
+	if err := validateListenAddress("WORKER_METRICS_ADDR", c.Metrics.WorkerAddress); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateListenAddress(name, value string) error {
+	_, portText, err := net.SplitHostPort(value)
+	if err != nil {
+		return fmt.Errorf("%s must be a host:port address: %w", name, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("%s port must be between 1 and 65535", name)
 	}
 	return nil
 }

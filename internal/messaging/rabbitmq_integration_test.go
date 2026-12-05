@@ -14,7 +14,35 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	testintegration "github.com/isaacmain254/notification-system/internal/testsupport/integration"
 )
+
+func TestMain(m *testing.M) {
+	var stop func(context.Context) error
+	if os.Getenv("TEST_RABBITMQ_URL") == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		endpoint, terminate, err := testintegration.StartRabbitMQ(ctx)
+		cancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "start RabbitMQ integration container:", err)
+			os.Exit(1)
+		}
+		stop = terminate
+		if err := os.Setenv("TEST_RABBITMQ_URL", endpoint); err != nil {
+			fmt.Fprintln(os.Stderr, "set TEST_RABBITMQ_URL:", err)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	if stop != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := stop(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "stop RabbitMQ integration container:", err)
+		}
+		cancel()
+	}
+	os.Exit(code)
+}
 
 func TestRabbitMQConfirmedPublishAndUnroutableDetection(t *testing.T) {
 	uri := os.Getenv("TEST_RABBITMQ_URL")

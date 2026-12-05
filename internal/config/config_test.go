@@ -73,3 +73,19 @@ func TestDeliveryRetryConfigurationRequiresOneDelayPerRetry(t *testing.T) {
 		t.Fatal("invalid retry delay accepted")
 	}
 }
+
+func TestMetricsAddressConfigurationAndValidation(t *testing.T) {
+	t.Setenv("API_METRICS_ADDR", DefaultAPIMetricsAddr)
+	t.Setenv("WORKER_METRICS_ADDR", DefaultWorkerMetricsAddr)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Metrics.APIAddress != DefaultAPIMetricsAddr || cfg.Metrics.WorkerAddress != DefaultWorkerMetricsAddr {
+		t.Fatalf("metrics defaults = %+v", cfg.Metrics)
+	}
+	t.Setenv("WORKER_METRICS_ADDR", "localhost:not-a-port")
+	if _, err := LoadConfig(); err == nil {
+		t.Fatal("invalid worker metrics listen address accepted")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	repo := database.NewRepository(pool)
 	suffix := fmt.Sprintf("processor-%d", time.Now().UnixNano())
 	app, err := repo.CreateApplication(ctx, "processor integration", suffix)
@@ -64,11 +65,25 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	}
 	id := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", event.ID.Bytes[0:4], event.ID.Bytes[4:6], event.ID.Bytes[6:8], event.ID.Bytes[8:10], event.ID.Bytes[10:16])
 	processor := events.NewEventProcessor(repo)
-	if err := processor.Process(ctx, id); err != nil {
-		t.Fatal(err)
+	const duplicateDeliveries = 8
+	start := make(chan struct{})
+	processErrors := make(chan error, duplicateDeliveries)
+	var processing sync.WaitGroup
+	for range duplicateDeliveries {
+		processing.Add(1)
+		go func() {
+			defer processing.Done()
+			<-start
+			processErrors <- processor.Process(ctx, id)
+		}()
 	}
-	if err := processor.Process(ctx, id); err != nil {
-		t.Fatal(err)
+	close(start)
+	processing.Wait()
+	close(processErrors)
+	for err := range processErrors {
+		if err != nil {
+			t.Fatalf("concurrent duplicate event processing: %v", err)
+		}
 	}
 	var status string
 	if err := pool.QueryRow(ctx, `SELECT status FROM events WHERE id = $1`, event.ID).Scan(&status); err != nil {
@@ -118,12 +133,42 @@ func TestEventProcessorPersistsNotificationsAndDeliveryOutboxOnce(t *testing.T) 
 	if err := pool.QueryRow(ctx, `SELECT id::text FROM notifications WHERE event_id = $1 AND channel = 'sms'`, event.ID).Scan(&smsID); err != nil {
 		t.Fatal(err)
 	}
-	emailNotification, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60)
-	if err != nil || !claimed || emailNotification.AttemptNumber != 1 {
-		t.Fatalf("claim email delivery = %#v claimed %t error %v", emailNotification, claimed, err)
+	type claimResult struct {
+		notification delivery.Notification
+		claimed      bool
+		err          error
 	}
-	if _, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60); !errors.Is(err, delivery.ErrDeliveryInProgress) || claimed {
-		t.Fatalf("duplicate email claim = claimed %t error %v; want in-progress error", claimed, err)
+	claimStart := make(chan struct{})
+	claimResults := make(chan claimResult, duplicateDeliveries)
+	var claiming sync.WaitGroup
+	for range duplicateDeliveries {
+		claiming.Add(1)
+		go func() {
+			defer claiming.Done()
+			<-claimStart
+			notification, claimed, err := repo.ClaimDelivery(ctx, emailID, "email", 0, 1, 60)
+			claimResults <- claimResult{notification: notification, claimed: claimed, err: err}
+		}()
+	}
+	close(claimStart)
+	claiming.Wait()
+	close(claimResults)
+	var emailNotification delivery.Notification
+	successfulClaims, inProgressClaims := 0, 0
+	for result := range claimResults {
+		switch {
+		case result.err == nil && result.claimed:
+			successfulClaims++
+			emailNotification = result.notification
+		case errors.Is(result.err, delivery.ErrDeliveryInProgress) && !result.claimed:
+			inProgressClaims++
+		default:
+			t.Fatalf("unexpected concurrent delivery claim: claimed=%t error=%v", result.claimed, result.err)
+		}
+	}
+	if successfulClaims != 1 || inProgressClaims != duplicateDeliveries-1 || emailNotification.AttemptNumber != 1 {
+		t.Fatalf("concurrent delivery claims = successful:%d in-progress:%d attempt:%d",
+			successfulClaims, inProgressClaims, emailNotification.AttemptNumber)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE notifications SET updated_at=now()-interval '2 minutes' WHERE id=$1`, emailID); err != nil {
 		t.Fatal(err)

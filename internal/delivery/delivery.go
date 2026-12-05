@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	"github.com/isaacmain254/notification-system/internal/observability"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -72,6 +73,7 @@ type Service struct {
 	timeout     time.Duration
 	logger      *slog.Logger
 	retryPolicy RetryPolicy
+	metrics     *observability.Metrics
 }
 
 func NewService(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, loggers ...*slog.Logger) *Service {
@@ -85,11 +87,15 @@ func NewService(store Store, email EmailProvider, sms SMSProvider, timeout time.
 	return newService(store, email, sms, timeout, DefaultRetryPolicy(), logger)
 }
 
-func NewServiceWithPolicy(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, policy RetryPolicy, logger *slog.Logger) *Service {
+func NewServiceWithPolicy(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, policy RetryPolicy, logger *slog.Logger, metrics ...*observability.Metrics) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return newService(store, email, sms, timeout, policy, logger)
+	service := newService(store, email, sms, timeout, policy, logger)
+	if len(metrics) > 0 {
+		service.metrics = metrics[0]
+	}
+	return service
 }
 
 func newService(store Store, email EmailProvider, sms SMSProvider, timeout time.Duration, policy RetryPolicy, logger *slog.Logger) *Service {
@@ -119,6 +125,7 @@ func (s *Service) Deliver(ctx context.Context, notificationID, channel string, g
 
 	providerCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
+	providerStarted := time.Now()
 	var provider, providerMessageID string
 	var sendErr error
 	switch channel {
@@ -152,6 +159,9 @@ func (s *Service) Deliver(ctx context.Context, notificationID, channel string, g
 	default:
 		return fmt.Errorf("unsupported delivery channel %q", channel)
 	}
+	if s.metrics != nil {
+		s.metrics.DeliveryResult(channel, sendErr == nil, time.Since(providerStarted))
+	}
 	status, errorMessage := "succeeded", ""
 	if sendErr != nil {
 		status, errorMessage = "failed", sendErr.Error()
@@ -160,11 +170,29 @@ func (s *Service) Deliver(ctx context.Context, notificationID, channel string, g
 		return fmt.Errorf("record %s delivery result: %w", channel, err)
 	}
 	if sendErr != nil {
-		s.logger.Error("notification delivery failed", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", notification.RetryAttempt, "error", sendErr)
+		s.logger.Error("notification delivery failed",
+			"notification_id", notification.ID,
+			"channel", channel,
+			"provider", provider,
+			"attempt", notification.RetryAttempt,
+			"failure_kind", deliveryFailureKind(sendErr),
+			"error_type", fmt.Sprintf("%T", sendErr),
+		)
 	} else {
 		s.logger.Info("notification delivered", "notification_id", notification.ID, "channel", channel, "provider", provider, "attempt", notification.RetryAttempt, "provider_message_id", providerMessageID)
 	}
 	return nil
+}
+
+func deliveryFailureKind(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "provider_error"
+	}
 }
 
 // RetryFailed starts a fresh retry generation and leaves historical attempts intact.

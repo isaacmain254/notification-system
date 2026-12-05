@@ -101,8 +101,9 @@ func RunEventConsumer(ctx context.Context, cfg config.RabbitmqConfig, store Even
 					connected = false
 					continue
 				}
+				eventID := eventMessageID(delivery.Body)
 				if err := handleEvent(ctx, store, delivery); err != nil {
-					logger.Error("process RabbitMQ event", "message_id", delivery.MessageId, "error", err)
+					logger.Error("process RabbitMQ event", "message_id", delivery.MessageId, "event_id", eventID, "error", err)
 					if errors.Is(err, ErrInvalidEventMessage) {
 						if deadErr := DeadLetter(ctx, cfg, delivery, err.Error()); deadErr != nil {
 							logger.Error("dead-letter invalid event", "message_id", delivery.MessageId, "error", deadErr)
@@ -122,6 +123,7 @@ func RunEventConsumer(ctx context.Context, cfg config.RabbitmqConfig, store Even
 					}
 					continue
 				}
+				logger.Info("event message processed", "message_id", delivery.MessageId, "event_id", eventID)
 				if err := delivery.Ack(false); err != nil {
 					logger.Error("acknowledge RabbitMQ event", "message_id", delivery.MessageId, "error", err)
 					connected = false
@@ -132,4 +134,12 @@ func RunEventConsumer(ctx context.Context, cfg config.RabbitmqConfig, store Even
 		_ = conn.Close()
 	}
 	return nil
+}
+
+func eventMessageID(body []byte) string {
+	var message EventMessage
+	if err := json.Unmarshal(body, &message); err != nil {
+		return ""
+	}
+	return message.EventID
 }

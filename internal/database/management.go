@@ -20,6 +20,14 @@ func (r *Repository) Ready(ctx context.Context) error {
 	return nil
 }
 
+func (r *Repository) CountUnpublishedOutboxMessages(ctx context.Context) (int64, error) {
+	var count int64
+	if err := r.db.QueryRow(ctx, `SELECT count(*) FROM outbox_messages WHERE published_at IS NULL`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count unpublished outbox messages: %w", err)
+	}
+	return count, nil
+}
+
 func (r *Repository) GetEventForApplication(ctx context.Context, applicationID pgtype.UUID, eventID string) (sqlc.Event, error) {
 	id, err := parseUUID(eventID)
 	if err != nil {

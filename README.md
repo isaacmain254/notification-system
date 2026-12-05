@@ -13,29 +13,38 @@ go run ./cmd/api
 
 The database listens on the configured `DB_PORT` (default `5432`), RabbitMQ on `RABBITMQ_PORT` (default `5672`), and its management UI on port `15672`. The API listens on `SERVICE_PORT` (default `5000`) and verifies the database connection at startup. Start `go run ./cmd/worker` in a second terminal to publish outbox messages, process events, and deliver email and mock SMS. SMTP defaults target Mailpit locally; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, optional `SMTP_USERNAME`/`SMTP_PASSWORD`, and `SMTP_TLS_MODE` (`none`, `starttls`, or `implicit`) for another SMTP server. Delivery failures are retried up to `DELIVERY_MAX_ATTEMPTS` (default 5), with delays from `DELIVERY_RETRY_DELAYS` (default `5s,30s,2m,5m`) and are sent to RabbitMQ's dead-letter queue after exhaustion. The number of retry delays must be one fewer than the max attempts. The worker retries RabbitMQ connections while the broker is unavailable.
 
-Useful Make targets are `make db-up`, `make rabbitmq-up`, `make infra-up`, `make db-down`, `make migrate-up`, `make migrate-down`, `make sqlc`, `make test`, and `make vet`. The `migrate-down` target drops the current schema migration; use it only with disposable development data.
+Useful Make targets are `make db-up`, `make rabbitmq-up`, `make infra-up`, `make db-down`, `make migrate-up`, `make migrate-down`, `make sqlc`, `make test`, `make test-race`, `make test-integration`, and `make vet`. The `migrate-down` target drops the current schema migration; use it only with disposable development data.
 
 ## SQL generation and integration tests
 
 Install sqlc, then run `make sqlc` after changing a migration or query. Generated files are under `internal/database/sqlc` and should not be edited by hand.
 
-Run the PostgreSQL integration test against a dedicated database after applying migrations:
+Integration tests start isolated PostgreSQL and RabbitMQ containers with Testcontainers, and apply migrations automatically. Docker must be running. You can point tests at existing dedicated services by setting `TEST_DATABASE_URL` and/or `TEST_RABBITMQ_URL`; when a URL is provided, that service is not started by Testcontainers. An existing test database must already have the project migrations applied.
 
 ```powershell
-$env:TEST_DATABASE_URL = "postgres://postgres:password@localhost:5432/notification-system?sslmode=disable"
-go test -tags=integration ./internal/...
+go test -tags=integration ./...
 ```
 
-The integration test is skipped unless `TEST_DATABASE_URL` is set. It inserts isolated rows and removes them through the application foreign key cascade.
+The tests use unique application and event IDs and clean up their database rows after each run.
 
-RabbitMQ integration tests use a dedicated broker URL and verify persistent confirmed publishing, unroutable-message detection, and redelivery after a negative acknowledgement:
+RabbitMQ integration tests verify confirmed publishing, unroutable-message detection, redelivery after a negative acknowledgement, retry TTL routing, and the complete event-to-delivery flow.
 
 ```powershell
-$env:TEST_RABBITMQ_URL = "amqp://notification:notification-dev-password@localhost:5672/"
 go test -tags=integration ./internal/messaging
 ```
 
-The RabbitMQ integration test is skipped unless `TEST_RABBITMQ_URL` is set.
+Set `TEST_RABBITMQ_URL` to use an existing dedicated broker instead of a container.
+
+## Logs and metrics
+
+The API and worker write structured JSON logs. Request IDs are added by HTTP middleware; event and notification identifiers, channel, provider, and attempt number are included where available. API keys, recipient contact details, and full event payloads are not logged.
+
+Prometheus metrics are served on private loopback addresses by default:
+
+- API: `http://127.0.0.1:9090/metrics`
+- Worker: `http://127.0.0.1:9091/metrics`
+
+Change `API_METRICS_ADDR` or `WORKER_METRICS_ADDR` to bind a different interface for a scraper. These are separate process-local registries, so scrape both: ingestion is counted in the API process, while processing, delivery, queue timing, outbox backlog, and `worker_up` are observed by the worker. Labels use bounded values such as channel and outcome; resource IDs are intentionally not metric labels.
 
 ## Register an integrating application
 

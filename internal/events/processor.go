@@ -6,8 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"log/slog"
 	"strings"
 	texttemplate "text/template"
+	"time"
+
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 var ErrPermanentProcessing = errors.New("permanent event processing error")
@@ -41,20 +45,66 @@ type EventProcessingStore interface {
 	MarkEventFailed(context.Context, string) error
 }
 
-type EventProcessor struct{ store EventProcessingStore }
+type EventProcessor struct {
+	store   EventProcessingStore
+	metrics *observability.Metrics
+	logger  *slog.Logger
+}
 
-func NewEventProcessor(store EventProcessingStore) *EventProcessor {
-	return &EventProcessor{store: store}
+func NewEventProcessor(store EventProcessingStore, metrics ...*observability.Metrics) *EventProcessor {
+	return NewEventProcessorWithLogger(store, slog.Default(), metrics...)
+}
+
+func NewEventProcessorWithLogger(store EventProcessingStore, logger *slog.Logger, metrics ...*observability.Metrics) *EventProcessor {
+	var instrumentation *observability.Metrics
+	if len(metrics) > 0 {
+		instrumentation = metrics[0]
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &EventProcessor{store: store, metrics: instrumentation, logger: logger}
 }
 
 // Process completes database work before returning, making the broker ack a durable handoff.
 func (p *EventProcessor) Process(ctx context.Context, eventID string) error {
-	err := p.store.ProcessEvent(ctx, eventID, renderNotifications)
+	started := time.Now()
+	created := make(map[string]int)
+	err := p.store.ProcessEvent(ctx, eventID, func(input ProcessData) ([]RenderedNotification, error) {
+		rendered, err := renderNotifications(input)
+		if err == nil {
+			for _, notification := range rendered {
+				created[notification.Channel]++
+			}
+		}
+		return rendered, err
+	})
 	if err == nil || !errors.Is(err, ErrPermanentProcessing) {
+		if p.metrics != nil {
+			p.metrics.ObserveEventProcessing(time.Since(started))
+		}
+		if err == nil {
+			if p.metrics != nil {
+				p.metrics.EventProcessed()
+				for channel, count := range created {
+					for range count {
+						p.metrics.NotificationCreated(channel)
+					}
+				}
+			}
+		} else {
+			p.logger.Error("event processing failed", "event_id", eventID, "failure_kind", "transient_processing")
+		}
 		return err
 	}
 	if markErr := p.store.MarkEventFailed(ctx, eventID); markErr != nil {
+		p.logger.Error("mark permanent event failure", "event_id", eventID, "failure_kind", "database")
 		return fmt.Errorf("mark permanently invalid event failed: %w (processing error: %v)", markErr, err)
+	}
+	p.logger.Warn("event marked failed", "event_id", eventID, "failure_kind", "permanent_processing")
+	if p.metrics != nil {
+		p.metrics.EventFailed()
+		p.metrics.ObserveEventProcessing(time.Since(started))
 	}
 	return nil
 }

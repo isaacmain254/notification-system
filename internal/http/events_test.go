@@ -15,6 +15,7 @@ import (
 
 	"github.com/isaacmain254/notification-system/internal/applications"
 	"github.com/isaacmain254/notification-system/internal/events"
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 const testAPIKey = "test-api-key"
@@ -114,6 +115,23 @@ func TestAuthLookupFailureReturnsUnavailable(t *testing.T) {
 	res := sendEvent(router, validBody, testAPIKey, "key-1")
 	if res.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want %d", res.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestAcceptedEventIncrementsIngestionMetric(t *testing.T) {
+	appID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+	store := &testEventStore{hashes: make(map[string]string), ids: make(map[string]string)}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metrics := observability.NewMetrics()
+	router := NewRouterWithMetrics(testApplicationLookup{id: appID}, events.NewService(store), logger, metrics)
+	response := sendEvent(router, validBody, testAPIKey, "metric-event-1")
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("ingestion status = %d, want %d", response.Code, http.StatusAccepted)
+	}
+	recorder := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recorder.Body.String(), "events_received_total 1") {
+		t.Fatalf("metrics output missing accepted event count: %s", recorder.Body.String())
 	}
 }
 

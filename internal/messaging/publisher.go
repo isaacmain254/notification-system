@@ -11,6 +11,7 @@ import (
 
 	"github.com/isaacmain254/notification-system/internal/config"
 	"github.com/isaacmain254/notification-system/internal/database/sqlc"
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 const (
@@ -22,6 +23,10 @@ type OutboxStore interface {
 	ClaimOutboxMessages(context.Context, int32, float64) ([]sqlc.OutboxMessage, error)
 	MarkOutboxMessagePublished(context.Context, pgtype.UUID) (int64, error)
 	RecordOutboxPublishFailure(context.Context, pgtype.UUID, string) (int64, error)
+}
+
+type outboxPendingCounter interface {
+	CountUnpublishedOutboxMessages(context.Context) (int64, error)
 }
 
 type confirmedPublisher struct {
@@ -105,9 +110,13 @@ func (p *confirmedPublisher) publish(ctx context.Context, ch *amqp.Channel, mess
 
 // RunOutboxPublisher continuously claims durable outbox work and publishes it.
 // Unpublished rows remain eligible after broker failures or process restarts.
-func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store OutboxStore, batchSize int32, logger *slog.Logger) error {
+func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store OutboxStore, batchSize int32, logger *slog.Logger, instrumentation ...*observability.Metrics) error {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	var metrics *observability.Metrics
+	if len(instrumentation) > 0 {
+		metrics = instrumentation[0]
 	}
 	if batchSize < 1 {
 		batchSize = 50
@@ -163,6 +172,7 @@ func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store Ou
 				}
 				continue
 			}
+			updateOutboxGauge(ctx, store, metrics, logger)
 			if len(messages) == 0 {
 				timer := time.NewTimer(outboxPollInterval)
 				select {
@@ -188,6 +198,7 @@ func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store Ou
 					logger.Error("mark outbox message published", "message_id", uuidText(message.ID), "error", err)
 				}
 			}
+			updateOutboxGauge(ctx, store, metrics, logger)
 		}
 		_ = ch.Close()
 		_ = conn.Close()
@@ -201,4 +212,20 @@ func RunOutboxPublisher(ctx context.Context, cfg config.RabbitmqConfig, store Ou
 		}
 	}
 	return nil
+}
+
+func updateOutboxGauge(ctx context.Context, store OutboxStore, metrics *observability.Metrics, logger *slog.Logger) {
+	if metrics == nil {
+		return
+	}
+	counter, ok := store.(outboxPendingCounter)
+	if !ok {
+		return
+	}
+	pending, err := counter.CountUnpublishedOutboxMessages(ctx)
+	if err != nil {
+		logger.Warn("count pending outbox messages", "error", err)
+		return
+	}
+	metrics.SetOutboxPending(pending)
 }

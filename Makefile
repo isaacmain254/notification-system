@@ -1,4 +1,4 @@
-.PHONY: db-up rabbitmq-up mailpit-up infra-up db-down run-api run-worker register-app migrate-up migrate-down sqlc test test-integration vet fmt
+.PHONY: db-up rabbitmq-up mailpit-up infra-up db-down run-api run-worker register-app migrate-up migrate-down sqlc test test-race test-integration vet fmt
 
 db-up:
 	docker compose up -d postgres
@@ -35,6 +35,9 @@ sqlc:
 
 test:
 	go test ./...
+
+test-race:
+	go test -race ./...
 
 test-integration:
 	go test -tags=integration ./internal/...

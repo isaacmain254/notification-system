@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/isaacmain254/notification-system/internal/events"
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 const maxEventRequestBytes = 1 << 20
@@ -26,10 +27,18 @@ type EventSubmitter interface {
 type EventHandler struct {
 	service EventSubmitter
 	logger  *slog.Logger
+	metrics *observability.Metrics
 }
 
-func NewEventHandler(service EventSubmitter, logger *slog.Logger) *EventHandler {
-	return &EventHandler{service: service, logger: logger}
+func NewEventHandler(service EventSubmitter, logger *slog.Logger, metrics ...*observability.Metrics) *EventHandler {
+	var instrumentation *observability.Metrics
+	if len(metrics) > 0 {
+		instrumentation = metrics[0]
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &EventHandler{service: service, logger: logger, metrics: instrumentation}
 }
 
 func (h *EventHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -85,6 +94,9 @@ func (h *EventHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusServiceUnavailable, "service_unavailable", "event could not be accepted; retry with the same Idempotency-Key")
 		}
 		return
+	}
+	if h.metrics != nil {
+		h.metrics.EventReceived()
 	}
 	h.logger.Info("event accepted", "request_id", middleware.GetReqID(r.Context()), "application_id", appID.String(), "event_id", eventID)
 	w.Header().Set("Content-Type", "application/json")

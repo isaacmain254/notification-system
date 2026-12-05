@@ -13,6 +13,7 @@ import (
 
 	"github.com/isaacmain254/notification-system/internal/config"
 	"github.com/isaacmain254/notification-system/internal/messaging"
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 type MessageHandler interface {
@@ -46,12 +47,16 @@ func handleMessage(ctx context.Context, handler MessageHandler, channel string, 
 }
 
 // RunConsumer consumes one durable channel queue and reconnects after broker failures.
-func RunConsumer(ctx context.Context, cfg config.RabbitmqConfig, channel string, handler MessageHandler, prefetch int, logger *slog.Logger) error {
+func RunConsumer(ctx context.Context, cfg config.RabbitmqConfig, channel string, handler MessageHandler, prefetch int, logger *slog.Logger, instrumentation ...*observability.Metrics) error {
 	if channel != "email" && channel != "sms" {
 		return fmt.Errorf("unsupported delivery consumer channel %q", channel)
 	}
 	if logger == nil {
 		logger = slog.Default()
+	}
+	var metrics *observability.Metrics
+	if len(instrumentation) > 0 {
+		metrics = instrumentation[0]
 	}
 	if prefetch < 1 {
 		prefetch = 1
@@ -107,7 +112,12 @@ func RunConsumer(ctx context.Context, cfg config.RabbitmqConfig, channel string,
 					connected = false
 					continue
 				}
-				if err := handleMessage(ctx, handler, channel, msg); err != nil {
+				started := time.Now()
+				handleErr := handleMessage(ctx, handler, channel, msg)
+				if metrics != nil {
+					metrics.ObserveQueueProcessing(channel, time.Since(started))
+				}
+				if err := handleErr; err != nil {
 					logger.Error("deliver notification", "channel", channel, "message_id", msg.MessageId, "error", err)
 					if errors.Is(err, ErrInvalidDeliveryMessage) {
 						if deadErr := messaging.DeadLetter(ctx, cfg, msg, err.Error()); deadErr != nil {

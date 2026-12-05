@@ -30,4 +30,6 @@ const (
 	DefaultSMTPFrom               = "notifications@localhost"
 	DefaultSMTPTLSMode            = "none"
 	DefaultProviderTimeoutSeconds = 15
+	DefaultAPIMetricsAddr         = "127.0.0.1:9090"
+	DefaultWorkerMetricsAddr      = "127.0.0.1:9091"
 )

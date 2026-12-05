@@ -20,7 +20,35 @@ import (
 	"github.com/isaacmain254/notification-system/internal/database"
 	"github.com/isaacmain254/notification-system/internal/events"
 	apphttp "github.com/isaacmain254/notification-system/internal/http"
+	testintegration "github.com/isaacmain254/notification-system/internal/testsupport/integration"
 )
+
+func TestMain(m *testing.M) {
+	var stop func(context.Context) error
+	if os.Getenv("TEST_DATABASE_URL") == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		dsn, terminate, err := testintegration.StartPostgres(ctx)
+		cancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "start HTTP integration PostgreSQL:", err)
+			os.Exit(1)
+		}
+		stop = terminate
+		if err := os.Setenv("TEST_DATABASE_URL", dsn); err != nil {
+			fmt.Fprintln(os.Stderr, "set TEST_DATABASE_URL:", err)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	if stop != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		if err := stop(ctx); err != nil {
+			fmt.Fprintln(os.Stderr, "stop HTTP integration PostgreSQL:", err)
+		}
+		cancel()
+	}
+	os.Exit(code)
+}
 
 func TestAuthenticatedEventIngestionEndToEnd(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")

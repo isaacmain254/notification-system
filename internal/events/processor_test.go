@@ -3,8 +3,12 @@ package events
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/isaacmain254/notification-system/internal/observability"
 )
 
 type processorStore struct {
@@ -76,5 +80,24 @@ func TestEventProcessorMarksPermanentFailuresAndRetriesTransientErrors(t *testin
 	transient := &processorStore{processErr: errors.New("database unavailable")}
 	if err := NewEventProcessor(transient).Process(context.Background(), "id"); err == nil || transient.failed {
 		t.Fatalf("transient processing: error=%v failed=%t, want retryable error", err, transient.failed)
+	}
+}
+
+func TestEventProcessorRecordsSuccessAndCreationMetrics(t *testing.T) {
+	metrics := observability.NewMetrics()
+	if err := NewEventProcessor(&processorStore{}, metrics).Process(context.Background(), "event-1"); err != nil {
+		t.Fatal(err)
+	}
+	recorder := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, expected := range []string{
+		"events_processed_total 1",
+		`notifications_created_total{channel="email"} 1`,
+		`notifications_created_total{channel="inapp"} 1`,
+		`notifications_created_total{channel="sms"} 1`,
+	} {
+		if !strings.Contains(recorder.Body.String(), expected) {
+			t.Errorf("metrics output missing %q", expected)
+		}
 	}
 }

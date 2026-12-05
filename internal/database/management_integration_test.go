@@ -29,7 +29,7 @@ func TestManagementRepositoryScopesAndUpdatesResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	repo := database.NewRepository(pool)
 	suffix := fmt.Sprintf("management-%d", time.Now().UnixNano())
 	app, err := repo.CreateApplication(ctx, "management integration", suffix)
